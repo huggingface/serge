@@ -1413,6 +1413,7 @@ def _run_task_worker(job: Job, worker_cfg: Config, req: TaskRequest) -> None:
         emit("done", "")
     finally:
         _notify_task_finished(worker_cfg, req, job)
+        _post_comment_revision_outcome(req, job)
         _clone_cache.release(checkout)
         _persist_terminal(job)
 
@@ -1465,6 +1466,7 @@ def _finalize_task(job_id: str) -> bool:
     # carry a ReviewRequest, which has no notification fields).
     if job.kind == "task":
         _notify_task_finished(task.worker_cfg, task.req, job)
+        _post_comment_revision_outcome(task.req, job)
     _persist_terminal(job)
     return True
 
@@ -2084,6 +2086,84 @@ def _lookup_pr_head_ref(
         return None
 
 
+def _ack_comment_reaction(
+    installation_id: int, owner: str, repo: str, comment_id: Optional[int]
+) -> None:
+    """React 👀 to the trigger comment so the maintainer sees serge took the
+    request — the task runs for minutes and the commit is the only other signal.
+    Best-effort; a failed reaction never blocks the dispatch."""
+    if not comment_id:
+        return
+    try:
+        assert cfg.github_app_id and cfg.github_private_key
+        token = installation_token(
+            cfg.github_app_id, cfg.github_private_key, installation_id
+        )
+        GitHubClient(token).add_reaction_to_issue_comment(
+            owner, repo, comment_id, "eyes"
+        )
+    except Exception:  # noqa: BLE001
+        log.warning(
+            "could not react to trigger comment %s on %s/%s",
+            comment_id,
+            owner,
+            repo,
+            exc_info=True,
+        )
+
+
+def _is_comment_revision_job(job: Job) -> bool:
+    """True for a task dispatched from a PR comment (not the OIDC /tasks flow,
+    which reports to its GitHub Actions caller, and not a review)."""
+    return (
+        job.kind == "task"
+        and job.source == "webhook"
+        and (job.task_spec or {}).get("source") == "comment"
+    )
+
+
+def _post_comment_revision_outcome(req: TaskRequest, job: Job) -> None:
+    """Report a comment-triggered revision's outcome back on the PR, so the
+    maintainer who asked gets closure instead of a silent task. No-op for any
+    other task. Best-effort — a failed post never affects the task result."""
+    if not _is_comment_revision_job(job) or not req.pr_number:
+        return
+    status = job.status
+    if status == "published":
+        body = ":white_check_mark: Pushed a revision to this PR."
+    elif status == "no_fix":
+        body = (
+            ":information_source: I looked at this but did not change the patch "
+            "(no safe edit found). Re-phrase the request and mention me again if "
+            "that is not what you expected."
+        )
+    elif status == "error":
+        reason = job.error or "the task failed; see the serge logs."
+        body = f":warning: I could not revise the patch: {reason}"
+    else:
+        # awaiting_approval and any non-terminal state: nothing to say here.
+        return
+    try:
+        assert cfg.github_app_id and cfg.github_private_key
+        installation_id = installation_id_for_repo(
+            cfg.github_app_id, cfg.github_private_key, req.owner, req.repo
+        )
+        token = installation_token(
+            cfg.github_app_id, cfg.github_private_key, installation_id
+        )
+        GitHubClient(token).post_issue_comment(
+            req.owner, req.repo, req.pr_number, body
+        )
+    except Exception:  # noqa: BLE001
+        log.warning(
+            "could not post comment-revision outcome to %s/%s#%d",
+            req.owner,
+            req.repo,
+            req.pr_number,
+            exc_info=True,
+        )
+
+
 async def _dispatch_comment_revision(
     req: ReviewRequest, installation_id: int
 ) -> Optional[Response]:
@@ -2190,6 +2270,13 @@ async def _dispatch_comment_revision(
     _prune_store()
     worker = _run_task_worker if cfg.task_execution == "inprocess" else _launch_task_pod
     _TASK_POOL.submit(worker, job, worker_cfg, task_req)
+    await asyncio.to_thread(
+        _ack_comment_reaction,
+        installation_id,
+        req.owner,
+        req.repo,
+        req.trigger_comment_id,
+    )
     log.info(
         "queued comment-revision task %s for %s/%s#%d by %s using %s model=%s",
         job.id,

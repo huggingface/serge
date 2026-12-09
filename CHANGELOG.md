@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Comment-revision acknowledges and reports back.** A comment-triggered
+  revision now reacts 👀 to the trigger comment the moment serge takes the task
+  (the task runs for minutes, so this closes the silent gap), and posts the
+  outcome on the PR when it finishes: a short confirmation on a pushed revision,
+  the reason when it made no change, or the error when it could not revise (e.g.
+  the follow-up cap). Both execution backends (inprocess + per-task pod) report
+  through the same path; nothing is posted for the OIDC `/tasks` flow, which
+  answers its GitHub Actions caller instead.
+
 - **Steer a serge fix PR by commenting on it.** A `@askserge <instruction>`
   comment on a PR whose head is in serge's own branch namespace now runs the
   write-capable task flow in `existing_pr` mode — serge revises the patch and
