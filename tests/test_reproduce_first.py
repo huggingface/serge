@@ -21,6 +21,62 @@ CTX = (
 )
 
 
+class MakeVerifyGateTests(unittest.TestCase):
+    def _plan(self):
+        return tasks.TaskPlan(title="t", body="b", patch="p")
+
+    def _req(self, **kw):
+        base = dict(
+            owner="o",
+            repo="r",
+            base_ref="main",
+            instruction="x",
+            context=CTX,
+            mode="existing_pr",
+            pr_number=1,
+        )
+        base.update(kw)
+        return tasks.TaskRequest(**base)
+
+    def test_skipped_for_maintainer_revision(self):
+        # gpu_verify=False (comment-driven revision): no gate, and it says so,
+        # even though verify_on_gpu is globally enabled.
+        logs = []
+        gate = tasks._make_verify_gate(
+            types.SimpleNamespace(verify_on_gpu=True),
+            object(),
+            self._req(gpu_verify=False),
+            self._plan(),
+            "job",
+            lambda kind, text: logs.append(text),
+        )
+        self.assertIsNone(gate)
+        self.assertTrue(any("skipped" in t for t in logs))
+
+    def test_built_for_a_ci_fix(self):
+        # Default gpu_verify=True with a failure group -> a real gate.
+        cfg = types.SimpleNamespace(
+            verify_on_gpu=True,
+            verify_machine_type="aws-g5-12xlarge-cache",
+            verify_run_collateral=False,
+        )
+        gate = tasks._make_verify_gate(
+            cfg, object(), self._req(), self._plan(), "job", lambda kind, text: None
+        )
+        self.assertIsNotNone(gate)
+
+    def test_disabled_globally_returns_none(self):
+        gate = tasks._make_verify_gate(
+            types.SimpleNamespace(verify_on_gpu=False),
+            object(),
+            self._req(),
+            self._plan(),
+            "job",
+            lambda kind, text: None,
+        )
+        self.assertIsNone(gate)
+
+
 def _cfg(reproduce_first=True, bail_on_env=True):
     return types.SimpleNamespace(
         verify_on_gpu=True,
