@@ -240,6 +240,9 @@ class WebappWebhookTests(unittest.TestCase):
         self.assertEqual(
             task_req.instruction, "the quality gate is red, fix the patch"
         )
+        # A maintainer revision has no failure group, so the GPU verify gate
+        # (which would find no node-ids and revert the commit) must be off.
+        self.assertFalse(task_req.gpu_verify)
 
     def test_comment_revision_acks_with_eyes_reaction(self) -> None:
         if TestClient is None:

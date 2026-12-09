@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A comment-driven revision no longer reverts its own commit.** The pre-PR GPU
+  verify gate re-runs the failure group's test node-ids to confirm a fix — but a
+  maintainer's `@askserge` revision carries no failure group, so the gate parsed
+  no node-ids, returned `no_targets`, read that as "not confirmed", and rolled
+  the branch back, discarding the very change that was asked for (seen on
+  transformers#51806: serge pushed the refactor, then reverted it). Such tasks
+  now skip the gate (new `TaskRequest.gpu_verify`, off for comment revisions) and
+  keep the commit — there is no failing test to verify against, and the
+  maintainer is the reviewer.
+
 ### Added
 
 - **Comment-revision acknowledges and reports back.** A comment-triggered

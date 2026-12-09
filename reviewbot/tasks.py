@@ -202,6 +202,12 @@ class TaskRequest:
     slack_channel: Optional[str] = None
     slack_notify_pr_created: bool = True
     slack_notify_task_finished: bool = False
+    # Run the pre-PR GPU verify gate for this task. Off for a maintainer's
+    # comment-driven revision: it carries no failure group, so the gate parses
+    # no test node-ids, returns ``no_targets``, and — reading that as "not
+    # confirmed" — reverts the very commit the maintainer asked for. There is
+    # nothing to verify (no failing test), and the maintainer is the reviewer.
+    gpu_verify: bool = True
     # Resolved during processing (existing_pr): the PR's head branch.
     head_branch: Optional[str] = None
     # Set by reproduce-first when the group reproduced on GPU: the run that
@@ -2384,6 +2390,16 @@ def _make_verify_gate(
     commit only when ``outcome.is_fixed``. Wired for both ``new_pr`` and
     ``existing_pr``."""
     if not cfg.verify_on_gpu:
+        return None
+    if not req.gpu_verify:
+        # A maintainer's comment-driven revision has no failure group to verify
+        # against; running the gate would only parse no node-ids and revert the
+        # requested commit. Skip it and keep the patch.
+        emit_fn(
+            "log",
+            "GPU verify: skipped (maintainer-requested revision, no failure "
+            "group to confirm against).",
+        )
         return None
     block = _select_failure_block(req, plan)
     # The gate re-runs the group's own node-ids, which is full coverage for a

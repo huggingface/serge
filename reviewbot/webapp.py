@@ -2215,6 +2215,9 @@ async def _dispatch_comment_revision(
             exc_info=True,
         )
         return None
+    # A maintainer's revision has no failure group; the GPU verify gate would
+    # find no test node-ids and revert the commit it was asked to make.
+    task_req.gpu_verify = False
 
     spec_summary = {
         "mode": task_req.mode,
