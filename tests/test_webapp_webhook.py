@@ -241,6 +241,100 @@ class WebappWebhookTests(unittest.TestCase):
             task_req.instruction, "the quality gate is red, fix the patch"
         )
 
+    def test_comment_revision_acks_with_eyes_reaction(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        webapp = self._import_webapp(TASK_API_ENABLED="1")
+        self._seed_task_write_config(webapp)
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="serge/fix-42"),
+            patch.object(webapp._TASK_POOL, "submit"),
+            patch.object(webapp, "installation_token", return_value="gh-token"),
+            patch.object(webapp, "GitHubClient") as github_client,
+        ):
+            response = self._post_comment(webapp, _issue_comment_payload())
+
+        self.assertEqual(response.status_code, 202)
+        github_client.return_value.add_reaction_to_issue_comment.assert_called_once_with(
+            "acme", "widgets", 9001, "eyes"
+        )
+
+    def _comment_task_job(self, webapp, status: str, error: str = ""):
+        job = webapp.Job(
+            id="job-x",
+            user="maintainer",
+            target_owner="acme",
+            target_repo="widgets",
+            target_number=42,
+            trigger_comment="fix the patch",
+            llm_provider="hf",
+            llm_api_base="https://router.huggingface.co/v1",
+            llm_model="m",
+            created_at=1.0,
+            llm_api_key="k",
+            source="webhook",
+            kind="task",
+            task_spec={"source": "comment"},
+        )
+        job.status = status
+        job.error = error
+        req = webapp.TaskRequest(
+            owner="acme",
+            repo="widgets",
+            base_ref="main",
+            instruction="fix the patch",
+            context="",
+            mode="existing_pr",
+            pr_number=42,
+        )
+        return job, req
+
+    def test_comment_revision_outcome_posts_on_publish(self) -> None:
+        webapp = self._import_webapp()
+        job, req = self._comment_task_job(webapp, status="published")
+        with (
+            patch.object(webapp, "installation_id_for_repo", return_value=7),
+            patch.object(webapp, "installation_token", return_value="gh-token"),
+            patch.object(webapp, "GitHubClient") as github_client,
+        ):
+            webapp._post_comment_revision_outcome(req, job)
+        github_client.return_value.post_issue_comment.assert_called_once()
+        owner, repo, number, body = (
+            github_client.return_value.post_issue_comment.call_args.args
+        )
+        self.assertEqual((owner, repo, number), ("acme", "widgets", 42))
+        self.assertIn("Pushed a revision", body)
+
+    def test_comment_revision_outcome_posts_reason_on_error(self) -> None:
+        webapp = self._import_webapp()
+        job, req = self._comment_task_job(
+            webapp, status="error", error="follow-up loop cap reached"
+        )
+        with (
+            patch.object(webapp, "installation_id_for_repo", return_value=7),
+            patch.object(webapp, "installation_token", return_value="gh-token"),
+            patch.object(webapp, "GitHubClient") as github_client,
+        ):
+            webapp._post_comment_revision_outcome(req, job)
+        _, _, _, body = github_client.return_value.post_issue_comment.call_args.args
+        self.assertIn("could not revise", body)
+        self.assertIn("follow-up loop cap reached", body)
+
+    def test_comment_revision_outcome_noop_for_oidc_task(self) -> None:
+        webapp = self._import_webapp()
+        job, req = self._comment_task_job(webapp, status="published")
+        # An OIDC /tasks job (source="task") must not get a PR comment.
+        job.source = "task"
+        job.task_spec = {}
+        with (
+            patch.object(webapp, "installation_id_for_repo", return_value=7),
+            patch.object(webapp, "installation_token", return_value="gh-token"),
+            patch.object(webapp, "GitHubClient") as github_client,
+        ):
+            webapp._post_comment_revision_outcome(req, job)
+        github_client.return_value.post_issue_comment.assert_not_called()
+
     def test_comment_on_human_pr_stays_a_review(self) -> None:
         if TestClient is None:
             self.skipTest("fastapi is not installed")
