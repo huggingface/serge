@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The comment-revision outcome reads as a reply to the ask.** Instead of a bare
+  top-level comment, serge now @mentions the asker, links their original comment,
+  and quotes it above the ✅/ℹ️/⚠️ line — GitHub issue comments do not thread, so
+  this is the closest to a threaded reply.
+
 ### Fixed
 
 - **A comment-driven revision no longer reverts its own commit.** The pre-PR GPU

@@ -278,7 +278,7 @@ class WebappWebhookTests(unittest.TestCase):
             llm_api_key="k",
             source="webhook",
             kind="task",
-            task_spec={"source": "comment"},
+            task_spec={"source": "comment", "actor": "maintainer", "comment_id": 9001},
         )
         job.status = status
         job.error = error
@@ -308,6 +308,10 @@ class WebappWebhookTests(unittest.TestCase):
         )
         self.assertEqual((owner, repo, number), ("acme", "widgets", 42))
         self.assertIn("Pushed a revision", body)
+        # Reads as a reply to the original ask: mention + link + quote.
+        self.assertIn("@maintainer", body)
+        self.assertIn("#issuecomment-9001", body)
+        self.assertIn("> fix the patch", body)
 
     def test_comment_revision_outcome_posts_reason_on_error(self) -> None:
         webapp = self._import_webapp()

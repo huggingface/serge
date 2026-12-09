@@ -2122,10 +2122,31 @@ def _is_comment_revision_job(job: Job) -> bool:
     )
 
 
+def _comment_revision_reply_prefix(req: TaskRequest, job: Job) -> str:
+    """A quote-reply header pointing at the original ask. GitHub issue comments
+    (which the ``@mention`` trigger is) do not thread, so the outcome reads as a
+    reply by mentioning the asker, linking their comment, and quoting it."""
+    spec = job.task_spec or {}
+    commenter = spec.get("actor") or job.user
+    comment_id = spec.get("comment_id")
+    link = (
+        f"https://github.com/{req.owner}/{req.repo}/pull/{req.pr_number}"
+        f"#issuecomment-{comment_id}"
+    )
+    head = f"@{commenter} " if commenter else ""
+    head += f"on [your request]({link}):" if comment_id else "on your request:"
+    quote = ""
+    if req.instruction:
+        first = req.instruction.strip().splitlines()[0]
+        quote = f"\n\n> {first}"
+    return f"{head}{quote}\n\n"
+
+
 def _post_comment_revision_outcome(req: TaskRequest, job: Job) -> None:
-    """Report a comment-triggered revision's outcome back on the PR, so the
-    maintainer who asked gets closure instead of a silent task. No-op for any
-    other task. Best-effort — a failed post never affects the task result."""
+    """Report a comment-triggered revision's outcome as a reply to the original
+    ask, so the maintainer who asked gets closure instead of a silent task.
+    No-op for any other task. Best-effort — a failed post never affects the
+    task result."""
     if not _is_comment_revision_job(job) or not req.pr_number:
         return
     status = job.status
@@ -2143,6 +2164,7 @@ def _post_comment_revision_outcome(req: TaskRequest, job: Job) -> None:
     else:
         # awaiting_approval and any non-terminal state: nothing to say here.
         return
+    body = _comment_revision_reply_prefix(req, job) + body
     try:
         assert cfg.github_app_id and cfg.github_private_key
         installation_id = installation_id_for_repo(
@@ -2228,6 +2250,8 @@ async def _dispatch_comment_revision(
         "context_chars": len(task_req.context),
         "actor": req.commenter,
         "source": "comment",
+        # Lets the terminal outcome reply to the original ask (mention + link).
+        "comment_id": req.trigger_comment_id,
     }
     job = Job(
         id=uuid.uuid4().hex,
