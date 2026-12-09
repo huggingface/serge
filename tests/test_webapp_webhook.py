@@ -21,6 +21,25 @@ def _signature(secret: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
+def _issue_comment_payload(body: str = "@askserge the quality gate is red, fix the patch") -> dict:
+    return {
+        "action": "created",
+        "installation": {"id": 1234},
+        "comment": {
+            "id": 9001,
+            "body": body,
+            "author_association": "MEMBER",
+            "user": {"login": "maintainer"},
+        },
+        "issue": {
+            "number": 42,
+            "state": "open",
+            "pull_request": {"url": "https://api.github.com/repos/acme/widgets/pulls/42"},
+        },
+        "repository": {"full_name": "acme/widgets"},
+    }
+
+
 def _inline_payload() -> dict:
     return {
         "action": "created",
@@ -171,6 +190,130 @@ class WebappWebhookTests(unittest.TestCase):
         self.assertEqual(cfg.llm_api_key, "db-anthropic-key")
         self.assertEqual(cfg.llm_api_base, "https://api.anthropic.com")
         self.assertEqual(cfg.llm_model, "claude-opus-4-6")
+
+    def _seed_task_write_config(self, webapp) -> None:
+        webapp._store.insert_provider_config(
+            id="cfg-task",
+            provider="anthropic",
+            api_key="db-anthropic-key",
+            api_base=None,
+            default_model="claude-opus-4-6",
+            repo_pattern="acme/widgets",
+            allowed_users=[],
+            allowed_orgs=["acme-org"],
+            created_by="admin",
+            task_write_enabled=True,
+        )
+
+    def _post_comment(self, webapp, payload: dict):
+        client = TestClient(webapp.app)
+        body = json.dumps(payload).encode()
+        return client.post(
+            "/webhook",
+            content=body,
+            headers={
+                "X-GitHub-Event": "issue_comment",
+                "X-Hub-Signature-256": _signature("webhook-secret", body),
+            },
+        )
+
+    def test_comment_on_serge_pr_dispatches_revision_task(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        webapp = self._import_webapp(TASK_API_ENABLED="1")
+        self._seed_task_write_config(webapp)
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="serge/fix-42"),
+            patch.object(webapp._TASK_POOL, "submit") as task_submit,
+            patch.object(webapp._WEBHOOK_REVIEW_POOL, "submit") as review_submit,
+        ):
+            response = self._post_comment(webapp, _issue_comment_payload())
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json().get("kind"), "task")
+        review_submit.assert_not_called()
+        task_submit.assert_called_once()
+        task_req = task_submit.call_args.args[3]
+        self.assertEqual(task_req.mode, "existing_pr")
+        self.assertEqual(task_req.pr_number, 42)
+        self.assertEqual(
+            task_req.instruction, "the quality gate is red, fix the patch"
+        )
+
+    def test_comment_on_human_pr_stays_a_review(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        webapp = self._import_webapp(TASK_API_ENABLED="1")
+        self._seed_task_write_config(webapp)
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="fix-my-thing"),
+            patch.object(webapp._TASK_POOL, "submit") as task_submit,
+            patch.object(webapp._WEBHOOK_REVIEW_POOL, "submit") as review_submit,
+        ):
+            response = self._post_comment(webapp, _issue_comment_payload())
+
+        self.assertEqual(response.status_code, 202)
+        task_submit.assert_not_called()
+        review_submit.assert_called_once()
+
+    def test_comment_revision_disabled_stays_a_review(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        webapp = self._import_webapp(
+            TASK_API_ENABLED="1", TASK_COMMENT_REVISION="0"
+        )
+        self._seed_task_write_config(webapp)
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="serge/fix-42") as lookup,
+            patch.object(webapp._TASK_POOL, "submit") as task_submit,
+            patch.object(webapp._WEBHOOK_REVIEW_POOL, "submit") as review_submit,
+        ):
+            response = self._post_comment(webapp, _issue_comment_payload())
+
+        self.assertEqual(response.status_code, 202)
+        lookup.assert_not_called()
+        task_submit.assert_not_called()
+        review_submit.assert_called_once()
+
+    def test_bare_mention_on_serge_pr_stays_a_review(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        webapp = self._import_webapp(TASK_API_ENABLED="1")
+        self._seed_task_write_config(webapp)
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="serge/fix-42"),
+            patch.object(webapp._TASK_POOL, "submit") as task_submit,
+            patch.object(webapp._WEBHOOK_REVIEW_POOL, "submit") as review_submit,
+        ):
+            response = self._post_comment(
+                webapp, _issue_comment_payload(body="@askserge")
+            )
+
+        self.assertEqual(response.status_code, 202)
+        task_submit.assert_not_called()
+        review_submit.assert_called_once()
+
+    def test_comment_revision_without_write_optin_stays_a_review(self) -> None:
+        if TestClient is None:
+            self.skipTest("fastapi is not installed")
+        # TASK_API_ENABLED on, serge-owned head, but no provider_config opts the
+        # repo into the write flow -> fall back to a read-only review.
+        webapp = self._import_webapp(TASK_API_ENABLED="1")
+
+        with (
+            patch.object(webapp, "_lookup_pr_head_ref", return_value="serge/fix-42"),
+            patch.object(webapp._TASK_POOL, "submit") as task_submit,
+            patch.object(webapp._WEBHOOK_REVIEW_POOL, "submit") as review_submit,
+        ):
+            response = self._post_comment(webapp, _issue_comment_payload())
+
+        self.assertEqual(response.status_code, 202)
+        task_submit.assert_not_called()
+        review_submit.assert_called_once()
 
     def test_auto_published_webhook_posts_unparseable_failure_to_pr(self) -> None:
         webapp = self._import_webapp()

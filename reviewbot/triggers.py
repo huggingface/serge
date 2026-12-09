@@ -15,6 +15,21 @@ def _comment_starts_with_trigger(body: str, mention_trigger: str) -> bool:
     return stripped.split(None, 1)[0] == mention_trigger
 
 
+def strip_trigger_mention(body: str, mention_trigger: str) -> str:
+    """Return the instruction a commenter wrote after the leading mention.
+
+    Assumes ``body`` starts with ``mention_trigger`` (the caller has already
+    checked with :func:`_comment_starts_with_trigger`). Drops just that first
+    word and returns the rest, stripped — e.g. ``"@askserge fix the patch"`` ->
+    ``"fix the patch"``. An empty string means the comment was the bare mention.
+    """
+    stripped = (body or "").lstrip()
+    parts = stripped.split(None, 1)
+    if len(parts) < 2 or parts[0] != mention_trigger:
+        return ""
+    return parts[1].strip()
+
+
 def build_review_request(
     event_name: str,
     payload: dict,

@@ -1,6 +1,27 @@
 import unittest
 
-from reviewbot.triggers import build_review_request
+from reviewbot.triggers import build_review_request, strip_trigger_mention
+
+
+class StripTriggerMentionTests(unittest.TestCase):
+    def test_returns_text_after_the_mention(self) -> None:
+        self.assertEqual(
+            strip_trigger_mention("@askserge fix the patch", "@askserge"),
+            "fix the patch",
+        )
+
+    def test_tolerates_leading_whitespace_and_trims(self) -> None:
+        self.assertEqual(
+            strip_trigger_mention("   @askserge   do X  ", "@askserge"), "do X"
+        )
+
+    def test_bare_mention_is_empty(self) -> None:
+        self.assertEqual(strip_trigger_mention("@askserge", "@askserge"), "")
+        self.assertEqual(strip_trigger_mention("@askserge   ", "@askserge"), "")
+
+    def test_no_mention_is_empty(self) -> None:
+        self.assertEqual(strip_trigger_mention("please fix", "@askserge"), "")
+        self.assertEqual(strip_trigger_mention("", "@askserge"), "")
 
 
 class TriggerTests(unittest.TestCase):
