@@ -2401,7 +2401,14 @@ def _make_verify_gate(
             "group to confirm against).",
         )
         return None
-    block = _select_failure_block(req, plan)
+    # Verify EVERY node-id in the candidate group, not just the single
+    # highest-scoring bullet. The patch is applied to the whole group (e.g. a
+    # shared `max_memory` cap on an IntegrationTest class fixes every test in
+    # it), so proving only one bullet on GPU leaves the group's other tests
+    # riding on the fix unverified — the "2 OOM tests flagged, 1 verified" gap.
+    # Matches reproduce-first (_candidate_failure_lines) and the serge-tests
+    # marker, both of which already span the whole group.
+    block = _candidate_failure_lines(req)
     # The gate re-runs the group's own node-ids, which is full coverage for a
     # patch confined to those tests and none at all for a patch that edits the
     # scaffolding they share with the rest of the file. Ask for the collateral

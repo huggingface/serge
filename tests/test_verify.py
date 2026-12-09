@@ -574,3 +574,72 @@ def test_verdict_summary_not_emitted_when_no_artifact_came_back():
     )
     assert out.verdict == verify.NO_RESULT
     assert not [e for e in events if e[0] == "verify_result"]
+
+
+# ── the verify gate targets the WHOLE candidate group ─────────────────────────
+# The failure group below has two bullets. The gate must verify both, not just
+# the single bullet most similar to the patch — a shared fix (e.g. a per-GPU
+# `max_memory` cap on an IntegrationTest class) fixes every test in the group,
+# so proving only one on GPU leaves the rest riding on the fix unverified. This
+# is the "2 OOM tests flagged, 1 verified" gap (transformers#50483).
+
+_GROUP_CTX = (
+    "## Serge candidate failure group 1/1: cohere2_vision · OOM\n"
+    "\n"
+    "Failing tests:\n"
+    "- `tests/models/cohere2_vision/test_modeling_cohere2_vision.py"
+    "::Cohere2IntegrationTest::test_model_integration_forward` [multi-gpu] (OOM)\n"
+    "- `tests/models/cohere2_vision/test_modeling_cohere2_vision.py"
+    "::Cohere2IntegrationTest::test_model_integration_batched_generate` [multi-gpu] (OOM)\n"
+    "  ```\n"
+    "  torch.OutOfMemoryError: CUDA out of memory.\n"
+    "  ```\n"
+)
+
+
+def test_gate_verifies_every_node_id_in_the_group_not_just_one_bullet():
+    import types
+
+    from reviewbot import tasks
+
+    captured = {}
+
+    def _fake_run_gpu_verify(gh, **kw):
+        captured["block_lines"] = kw["block_lines"]
+        return verify.VerifyOutcome(verdict=verify.FIXED, run_url="u")
+
+    orig = tasks.run_gpu_verify
+    tasks.run_gpu_verify = _fake_run_gpu_verify
+    try:
+        cfg = types.SimpleNamespace(
+            verify_on_gpu=True,
+            verify_machine_type="aws-g5-12xlarge-cache",
+            verify_run_collateral=False,
+            verify_workflow_file="verify.yml",
+            verify_ref="main",
+            verify_transformersci_ref="main",
+            verify_poll_timeout=60,
+            verify_poll_interval=5,
+        )
+        req = types.SimpleNamespace(
+            context=_GROUP_CTX,
+            owner="huggingface",
+            repo="transformers",
+            gpu_verify=True,
+        )
+        # The patch echoes only the second test's name — scoring would pick that
+        # single bullet; the gate must still target both.
+        plan = tasks.TaskPlan(
+            title="Cap max_memory",
+            body="",
+            patch="test_model_integration_batched_generate",
+        )
+        gate = tasks._make_verify_gate(cfg, object(), req, plan, "job-1", lambda *a: None)
+        assert gate is not None
+        gate("base", "cand")
+    finally:
+        tasks.run_gpu_verify = orig
+
+    node_ids = verify.extract_verify_targets(captured["block_lines"], "default")[0]
+    assert any("test_model_integration_forward" in n for n in node_ids)
+    assert any("test_model_integration_batched_generate" in n for n in node_ids)
