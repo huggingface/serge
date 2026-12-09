@@ -1400,6 +1400,39 @@ class TaskLauncherTests(unittest.TestCase):
         )
         return job
 
+    def test_webhook_reviews_publish_comment_events(self):
+        webapp = self._import_webapp(REVIEW_EXECUTION="kubernetes")
+        for pod in (False, True):
+            with self.subTest(pod=pod):
+                job = self._webhook_review_job(webapp)
+                draft = webapp.decode_draft(
+                    '{"owner":"acme","repo":"widgets","number":7,"head_sha":"abc",'
+                    '"summary":"Please fix this","event":"REQUEST_CHANGES","comments":[]}'
+                )
+                gh = MagicMock()
+                req = webapp._pod_tasks[job.id].req
+                if pod:
+                    job.draft = draft
+                    with (
+                        patch.object(
+                            webapp, "installation_id_for_repo", return_value=1
+                        ),
+                        patch.object(webapp, "installation_token", return_value="tok"),
+                        patch.object(webapp, "GitHubClient", return_value=gh),
+                    ):
+                        webapp._webhook_publish_or_report(job)
+                else:
+                    with (
+                        patch.object(webapp, "_bool_env_safe", return_value=True),
+                        patch.object(webapp, "prepare_review", return_value=draft),
+                        patch.object(webapp, "_persist_terminal"),
+                    ):
+                        webapp._execute_review(
+                            job, webapp.cfg, gh, "tok", req, auto_publish=True
+                        )
+                self.assertEqual(gh.create_review.call_args.kwargs["event"], "COMMENT")
+                self.assertEqual(job.published_draft.event, "COMMENT")
+
     def test_webhook_review_auto_publishes_on_callback(self):
         if TestClient is None:
             self.skipTest("fastapi not installed")
