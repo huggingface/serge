@@ -220,6 +220,16 @@ class Config:
     task_api_enabled: bool = False
     task_oidc_issuer: str = "https://token.actions.githubusercontent.com"
     task_oidc_audience: str = "serge"
+    # Let maintainers steer a serge-opened fix PR by commenting on it: a
+    # ``mention_trigger`` comment on a PR whose head is in serge's own branch
+    # namespace runs the write-capable task flow in ``existing_pr`` mode (revise
+    # the patch), instead of a read-only review. Same author gate as a review
+    # (MEMBER/OWNER/COLLABORATOR) plus the repo's ``task_write_enabled`` opt-in,
+    # and the ``task_max_followups`` cap bounds the back-and-forth. Only serge's
+    # own branches are ever targeted (the existing_pr ownership guard); comments
+    # on human PRs stay reviews. Needs ``task_api_enabled``; default on where
+    # tasks are enabled, so a deployment can turn just this off.
+    task_comment_revision: bool = True
 
     # --- Dashboard API (/dashboard/*) -----------------------------------
     # GitHub writes the transformers-ci dashboard asks serge to make with its
@@ -718,6 +728,7 @@ class Config:
             web_github_app_url=(os.environ.get("WEB_GITHUB_APP_URL") or "").strip()
             or "https://github.com/apps/sergereview",
             task_api_enabled=_bool_env("TASK_API_ENABLED", False),
+            task_comment_revision=_bool_env("TASK_COMMENT_REVISION", True),
             task_oidc_issuer=(os.environ.get("TASK_OIDC_ISSUER") or "").strip()
             or "https://token.actions.githubusercontent.com",
             task_oidc_audience=(os.environ.get("TASK_OIDC_AUDIENCE") or "").strip()

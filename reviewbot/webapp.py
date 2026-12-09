@@ -98,6 +98,7 @@ from .slack_tool import post_task_finished_notification
 from .store import JobStore, decode_draft
 from .task_report import build_steps, build_tool_usage, split_instruction
 from .tasks import (
+    SERGE_BRANCH_NAMESPACE,
     TaskError,
     TaskResult,
     TaskRequest,
@@ -109,7 +110,7 @@ from .tasks import (
     task_candidate_requests,
 )
 from .toolchain_refresh import RefreshDispatcher, is_gate_broken, resolve_runner_image
-from .triggers import build_review_request
+from .triggers import build_review_request, strip_trigger_mention
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -2060,6 +2061,157 @@ async def _no_cache_static(request: Request, call_next):
     return response
 
 
+def _lookup_pr_head_ref(
+    installation_id: int, owner: str, repo: str, number: int
+) -> Optional[str]:
+    """Best-effort head branch of a PR, via an installation token. Returns None
+    on any error — the caller then treats the comment as a normal review."""
+    try:
+        assert cfg.github_app_id and cfg.github_private_key
+        token = installation_token(
+            cfg.github_app_id, cfg.github_private_key, installation_id
+        )
+        pr = GitHubClient(token).get_pr(owner, repo, number)
+        return (pr.get("head") or {}).get("ref") or None
+    except Exception:  # noqa: BLE001
+        log.warning(
+            "could not resolve head ref for %s/%s#%d; treating comment as a review",
+            owner,
+            repo,
+            number,
+            exc_info=True,
+        )
+        return None
+
+
+async def _dispatch_comment_revision(
+    req: ReviewRequest, installation_id: int
+) -> Optional[Response]:
+    """Run the write-capable task flow (``existing_pr``) from a maintainer's
+    comment on a serge-owned fix PR: the comment after the mention is the
+    instruction, and serge pushes a revised patch onto the PR branch.
+
+    Returns a Response when it takes over, or None to let the caller fall back to
+    the normal read-only review path — for a bare mention (a review request, not
+    a revision), a repo not opted into the write flow, or a malformed request.
+    The ``existing_pr`` ownership guard and ``task_max_followups`` cap still
+    apply inside the task runner; this only routes the request."""
+    instruction = strip_trigger_mention(req.trigger_comment_body, cfg.mention_trigger)
+    if not instruction:
+        return None
+    try:
+        worker_cfg, provider, llm_api_base, llm_model = _resolve_task_worker_cfg(
+            req.owner, req.repo
+        )
+    except HTTPException:
+        log.info(
+            "comment revision for %s/%s#%d requested but the write flow is not "
+            "enabled for the repo; posting a review instead",
+            req.owner,
+            req.repo,
+            req.number,
+        )
+        return None
+    try:
+        task_req = build_task_request(
+            {
+                "instruction": instruction,
+                "context": (
+                    f"{req.commenter} asked for this change in a comment on "
+                    f"serge's pull request #{req.number}. Revise the existing "
+                    "patch accordingly."
+                ),
+                "output": {"mode": "existing_pr", "pr_number": req.number},
+            },
+            owner=req.owner,
+            repo=req.repo,
+        )
+    except TaskError:
+        log.warning(
+            "could not build comment-revision task for %s/%s#%d",
+            req.owner,
+            req.repo,
+            req.number,
+            exc_info=True,
+        )
+        return None
+
+    spec_summary = {
+        "mode": task_req.mode,
+        "base_ref": task_req.base_ref,
+        "pr_number": task_req.pr_number,
+        "branch_prefix": task_req.branch_prefix,
+        "instruction": task_req.instruction[:1000],
+        "context_chars": len(task_req.context),
+        "actor": req.commenter,
+        "source": "comment",
+    }
+    job = Job(
+        id=uuid.uuid4().hex,
+        user=req.commenter,
+        target_owner=req.owner,
+        target_repo=req.repo,
+        target_number=req.number,
+        trigger_comment=_stored_instruction(task_req.instruction),
+        llm_provider=provider,
+        llm_api_base=llm_api_base,
+        llm_model=llm_model,
+        created_at=time.time(),
+        llm_api_key=worker_cfg.llm_api_key,
+        source="webhook",
+        kind="task",
+        task_spec=spec_summary,
+    )
+    _enable_job_billing(
+        job, _store.find_provider_config_for_repo(owner=req.owner, repo=req.repo)
+    )
+    worker_cfg = dataclasses.replace(
+        worker_cfg, llm_billing_session_id=_billing_session_id(job)
+    )
+    job.loop = asyncio.get_running_loop()
+    with _jobs_lock:
+        _jobs[job.id] = job
+    _store.insert_job(
+        id=job.id,
+        user=job.user,
+        target_owner=job.target_owner,
+        target_repo=job.target_repo,
+        target_number=job.target_number,
+        trigger_comment=job.trigger_comment,
+        llm_provider=job.llm_provider,
+        llm_api_base=job.llm_api_base,
+        llm_model=job.llm_model,
+        created_at=job.created_at,
+        status=job.status,
+        source="webhook",
+        kind="task",
+        task_spec_json=_json.dumps(spec_summary),
+    )
+    _prune_store()
+    worker = _run_task_worker if cfg.task_execution == "inprocess" else _launch_task_pod
+    _TASK_POOL.submit(worker, job, worker_cfg, task_req)
+    log.info(
+        "queued comment-revision task %s for %s/%s#%d by %s using %s model=%s",
+        job.id,
+        req.owner,
+        req.repo,
+        req.number,
+        req.commenter,
+        provider,
+        llm_model or "<auto>",
+    )
+    return JSONResponse(
+        status_code=202,
+        content={
+            "id": job.id,
+            "repo": f"{req.owner}/{req.repo}",
+            "mode": task_req.mode,
+            "kind": "task",
+            "url": f"/tasks/{req.owner}/{req.repo}/{job.id}",
+        },
+    )
+
+
 @app.post("/webhook")
 async def github_app_webhook(request: Request) -> Response:
     body = await request.body()
@@ -2088,6 +2240,24 @@ async def github_app_webhook(request: Request) -> Response:
     installation_id = installation.get("id")
     if not isinstance(installation_id, int):
         return Response(status_code=204)
+
+    # A trigger comment on serge's own fix PR steers the patch (write-capable
+    # task flow, existing_pr mode) rather than posting a read-only review. Only
+    # plain PR comments on a serge-owned head branch qualify; inline review-
+    # comment threads and human PRs fall through to the review path below.
+    if (
+        cfg.task_comment_revision
+        and cfg.task_api_enabled
+        and event == "issue_comment"
+        and req.inline is None
+    ):
+        head_ref = await asyncio.to_thread(
+            _lookup_pr_head_ref, installation_id, req.owner, req.repo, req.number
+        )
+        if head_ref and head_ref.startswith(SERGE_BRANCH_NAMESPACE):
+            handled = await _dispatch_comment_revision(req, installation_id)
+            if handled is not None:
+                return handled
 
     resolved = _resolve_webhook_worker_cfg(req)
     if resolved is None:

@@ -241,6 +241,32 @@ class BodyDecorationTests(unittest.TestCase):
         # The error + dashboard link do not depend on the search.
         self.assertIn("CI traceback", body)
 
+    def test_comment_revision_invite_shown_when_enabled(self):
+        cfg = types.SimpleNamespace(
+            is_staging=False,
+            task_comment_revision=True,
+            mention_trigger="@askserge",
+        )
+        body = tasks._decorate_body(cfg, self.plan, self.req)
+        self.assertIn("@askserge <what to change>", body)
+        # The invite is human-facing; the machine-readable group marker still
+        # has to be the very last line (the nightly triage parses it).
+        self.assertTrue(body.rstrip().splitlines()[-1].startswith("<!-- serge-tests: "))
+        # And it sits below the disclaimer, not above it.
+        self.assertLess(
+            body.index("produced automatically"),
+            body.index("@askserge <what to change>"),
+        )
+
+    def test_comment_revision_invite_absent_when_disabled(self):
+        cfg = types.SimpleNamespace(
+            is_staging=False,
+            task_comment_revision=False,
+            mention_trigger="@askserge",
+        )
+        body = tasks._decorate_body(cfg, self.plan, self.req)
+        self.assertNotIn("revise the patch", body)
+
 
 if __name__ == "__main__":
     unittest.main()
