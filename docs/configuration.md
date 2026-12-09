@@ -172,7 +172,7 @@ before. See [normalize validation](tasks-normalize.md) for the full setup.
 
 | Env var | Default | Description |
 | ------- | ------- | ----------- |
-| `TASK_NORMALIZE_COMMAND` | unset | Argv to run (shell-quoted, e.g. `bash -lc 'make style && make fix-repo'`). Unset disables validation. Operator/repo config — never request-supplied. |
+| `TASK_NORMALIZE_COMMAND` | unset | Argv to run (shell-quoted, e.g. `bash -lc 'make style && make fix-repo && make check-code-quality'`). Include the repo's **check** target, not just its fixers: `make style` runs in `--fix` mode and silently skips the check-only checkers (`types`, `modeling_structure`), so append `make check-code-quality` to match CI's quality gate 1:1. (Leaving the gate unset skips lint entirely — how PR #50992's `F821` shipped.) Unset disables validation. Operator/repo config — never request-supplied. |
 | `TASK_NORMALIZE_IMAGE` | unset | Docker image (repo toolchain baked in) for the `docker` backend. |
 | `TASK_SANDBOX_BACKEND` | `auto` | `bwrap` \| `docker` \| `kubernetes` \| `auto`. `auto` = docker when an image is set and the docker CLI is present, else bwrap. |
 | `TASK_NORMALIZE_TIMEOUT` | `1800` | Per-run timeout (seconds). |

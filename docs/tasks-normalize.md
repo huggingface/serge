@@ -160,11 +160,26 @@ See [configuration](configuration.md#post-llm-normalize-hook) for the full env
 var table. The minimum for transformers:
 
 ```
-TASK_NORMALIZE_COMMAND=bash -lc 'make style && make fix-repo'
+TASK_NORMALIZE_COMMAND=bash -lc 'make style && make fix-repo && make check-code-quality'
 TASK_NORMALIZE_IMAGE=serge/transformers-quality:latest
 TASK_SANDBOX_BACKEND=docker
 TASK_PREFLIGHT_COMMAND=bash -lc 'uv pip install -e . --system --no-deps --no-build-isolation && python -c "import transformers"'
 ```
+
+> **Two things matter here: enable the gate, and run the *check* target.**
+>
+> 1. **The gate only catches anything when it is enabled.** With
+>    `TASK_NORMALIZE_COMMAND` unset, nothing lint-checks the patch and a broken
+>    import can land a red `Check code quality` (PR #50992: a patch dropped a
+>    `torch_device` import still used elsewhere → `F821`, shipped unverified).
+>    `make style` alone already catches that one — `ruff check --fix` exits
+>    non-zero on the unfixable `F821` — *if the gate runs at all*.
+> 2. **Use the check target, not just the fixers.** `make style` runs in `--fix`
+>    mode, which *silently drops the check-only checkers* (`types`,
+>    `modeling_structure`); a patch that breaks those still passes the fix pass
+>    but fails CI. Appending `make check-code-quality` (the exact target CI's
+>    quality job runs) makes the normalize gate match CI 1:1, so every class is
+>    fed back to the model *before* the PR opens instead of landing red.
 
 The per-repo write opt-in (`task_write_enabled` on the repo's provider config)
 is the same as for the LLM task flow — the hook commits through the same path.
