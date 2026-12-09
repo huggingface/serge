@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `existing_pr` ownership guard keeps it to serge's own branches (comments on
   human PRs stay reviews) and `task_max_followups` bounds the back-and-forth. A
   bare mention stays a review. Gated by `TASK_COMMENT_REVISION` (default on
-  where `TASK_API_ENABLED` is set).
+  where `TASK_API_ENABLED` is set). The PR serge opens carries a one-line invite
+  pointing at this, below the disclaimer.
 
 - **Dashboard API (`/dashboard/*`).** The transformers-ci dashboard can ask serge
   to make the GitHub writes behind "Re-run failed tests", so its public-facing
