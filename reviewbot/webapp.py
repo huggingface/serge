@@ -1079,7 +1079,9 @@ def _execute_review(
             # Store the effective draft publish_review actually posted (e.g.
             # APPROVE downgraded to COMMENT) so the audit log doesn't claim
             # an approval GitHub never received.
-            job.published_draft = publish_review(worker_cfg, gh, draft)
+            job.published_draft = publish_review(
+                worker_cfg, gh, draft, edits=ReviewEdits(event="COMMENT")
+            )
             job.status = "published"
             _push_event(
                 job,
@@ -1866,9 +1868,10 @@ def _webhook_publish_or_report(job: Job) -> None:
         return
     if job.draft is not None:
         try:
-            # No edits: a webhook review auto-publishes exactly what the model
-            # produced (APPROVE may be downgraded inside publish_review).
-            job.published_draft = publish_review(worker_cfg, gh, job.draft)
+            # Webhook reviews are advisory and must not block the PR.
+            job.published_draft = publish_review(
+                worker_cfg, gh, job.draft, edits=ReviewEdits(event="COMMENT")
+            )
             job.status = "published"
         except EmptyReviewError as exc:
             # Nothing publishable came out of the model. Record it as an error
