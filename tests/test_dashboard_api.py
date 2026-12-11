@@ -513,6 +513,71 @@ class DashboardRouteTests(unittest.TestCase):
             self.assertEqual(relay.call_args.args[2]["run_id"], 123)
             self.assertEqual(relay.call_args.args[1], "secret")
 
+    def test_itf_work_accepts_only_the_triage_workflow_and_relays(self):
+        from types import SimpleNamespace
+        from reviewbot import itf_work
+
+        webapp = self._webapp(
+            DASHBOARD_API_TOKEN="secret",
+            DASHBOARD_ITF_WORK_URL="http://dashboard/project-health/agent-work",
+        )
+        client = TestClient(webapp.app)
+        body = {
+            "action": "start",
+            "tests": [
+                "tests/models/bert/test_modeling_bert.py::BertIntegrationTest::test_x"
+            ],
+            "url": "https://github.com/huggingface/transformers/pull/1",
+            "number": 1,
+        }
+        self.assertEqual(client.post("/dashboard/itf-work", json=body).status_code, 401)
+
+        def claims(repository, job_workflow_ref):
+            return SimpleNamespace(
+                repository=repository,
+                workflow_ref="",
+                raw={"job_workflow_ref": job_workflow_ref},
+            )
+
+        good = claims(itf_work.REPOSITORY, itf_work.JOB_WORKFLOW + "refs/heads/main")
+        cases = [
+            (
+                claims("someone/else", itf_work.JOB_WORKFLOW + "refs/heads/main"),
+                body,
+                403,
+            ),
+            (
+                claims(
+                    itf_work.REPOSITORY,
+                    "huggingface/transformers/.github/workflows/x.yml@refs/heads/main",
+                ),
+                body,
+                403,
+            ),
+            (good, {**body, "tests": ["../../etc/passwd"]}, 400),
+            (good, {**body, "login": "alice"}, 400),
+            (good, body, 200),
+        ]
+        for verified, payload, status in cases:
+            with (
+                patch.object(webapp, "verify_token", return_value=verified) as verify,
+                patch.object(
+                    itf_work, "relay", return_value={"status": "ok", "done": []}
+                ) as relay,
+            ):
+                response = client.post(
+                    "/dashboard/itf-work",
+                    json=payload,
+                    headers={"Authorization": "Bearer oidc-token"},
+                )
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(verify.call_args.kwargs["audience"], "serge")
+                if status == 200:
+                    self.assertEqual(relay.call_args.args[1], "secret")
+                    self.assertEqual(relay.call_args.args[2], body)
+                else:
+                    relay.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

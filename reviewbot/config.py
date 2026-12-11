@@ -242,6 +242,9 @@ class Config:
     dashboard_api_token: str = ""
     dashboard_interactive_tasks_enabled: bool = False
     dashboard_mic_progress_url: str = ""
+    # The exporter's /project-health/agent-work: the nightly triage's Fix
+    # failures entries, relayed by /dashboard/itf-work. Off when empty.
+    dashboard_itf_work_url: str = ""
     dashboard_repositories: tuple[str, ...] = (
         "huggingface/transformers",
         "huggingface/transformers-mic",
@@ -743,6 +746,9 @@ class Config:
             ),
             dashboard_mic_progress_url=(
                 os.environ.get("DASHBOARD_MIC_PROGRESS_URL") or ""
+            ).strip(),
+            dashboard_itf_work_url=(
+                os.environ.get("DASHBOARD_ITF_WORK_URL") or ""
             ).strip(),
             dashboard_cancel_workflows=_csv_env(
                 "DASHBOARD_CANCEL_WORKFLOWS", Config.dashboard_cancel_workflows

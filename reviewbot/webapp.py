@@ -44,6 +44,7 @@ from . import (
     dashboard_api,
     git_sha,
     task_pr_close,
+    itf_work,
     mic_progress,
 )
 from .billing import fetch_session_cost
@@ -2173,9 +2174,7 @@ def _post_comment_revision_outcome(req: TaskRequest, job: Job) -> None:
         token = installation_token(
             cfg.github_app_id, cfg.github_private_key, installation_id
         )
-        GitHubClient(token).post_issue_comment(
-            req.owner, req.repo, req.pr_number, body
-        )
+        GitHubClient(token).post_issue_comment(req.owner, req.repo, req.pr_number, body)
     except Exception:  # noqa: BLE001
         log.warning(
             "could not post comment-revision outcome to %s/%s#%d",
@@ -4138,6 +4137,46 @@ async def dashboard_mic_progress(request: Request) -> JSONResponse:
         )
     except Exception:
         raise HTTPException(status_code=503, detail="progress_unavailable") from None
+    return JSONResponse(result)
+
+
+@app.post("/dashboard/itf-work")
+async def dashboard_itf_work(request: Request) -> JSONResponse:
+    """The nightly integration-failure triage marks (or frees) the tests it
+    handed to serge on the dashboard's Fix failures page (itf_work)."""
+    if not (cfg.dashboard_api_token and cfg.dashboard_itf_work_url):
+        raise HTTPException(status_code=404, detail="itf_work_disabled")
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing_oidc_token")
+    try:
+        claims = await asyncio.to_thread(
+            verify_token,
+            authorization[7:],
+            issuer=cfg.task_oidc_issuer,
+            audience=cfg.task_oidc_audience,
+        )
+    except OIDCError:
+        raise HTTPException(status_code=401, detail="invalid_oidc_token") from None
+    try:
+        raw = await request.body()
+        if len(raw) > 65536:
+            raise ValueError("body_too_large")
+        payload = itf_work.verified_work(claims, json.loads(raw))
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="workflow_not_allowed") from None
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="invalid_itf_work") from None
+    try:
+        result = await asyncio.to_thread(
+            itf_work.relay,
+            cfg.dashboard_itf_work_url,
+            cfg.dashboard_api_token,
+            payload,
+        )
+    except Exception:
+        log.warning("itf-work relay to the dashboard failed", exc_info=True)
+        raise HTTPException(status_code=503, detail="dashboard_unavailable") from None
     return JSONResponse(result)
 
 
