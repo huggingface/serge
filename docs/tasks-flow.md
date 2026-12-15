@@ -215,6 +215,15 @@ the PR fixes only the group serge's patch matched — links for the others would
 noise. Validated on the way in (`http(s)` only, single-line labels, capped
 counts); anything malformed is dropped, never fatal. Absent field, no section.
 
+### `gpu_verify` — opting out of the GPU verify gate
+
+The gate, and reproduce-first before it, re-run the failing tests named in the
+context. A task with no failing
+test, such as a dependency bump, would get `no_targets` and never open a PR.
+Such a caller sends `"gpu_verify": false` (a JSON boolean; anything else is
+rejected) and verifies the PR itself. It turns off both GPU steps. Absent
+means on.
+
 ## Configuration
 
 | Env var | Default | Description |

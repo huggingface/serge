@@ -399,6 +399,14 @@ def build_task_request(
         notifications, "task_finished", default=False
     )
 
+    # Optional opt-out of the GPU verify gate, for a task whose change no
+    # failing test can confirm (a dependency bump). Absent means on. Without it
+    # such a task parses no node-ids, the gate answers ``no_targets``, and no PR
+    # is ever opened. The caller then owns verification.
+    gpu_verify = payload.get("gpu_verify", True)
+    if not isinstance(gpu_verify, bool):
+        raise TaskError("gpu_verify must be a boolean")
+
     pr_number: Optional[int] = None
     if mode == "existing_pr":
         raw = output.get("pr_number")
@@ -421,6 +429,7 @@ def build_task_request(
         slack_notify_task_finished=slack_notify_task_finished,
         test_links=pr_links.sanitize_test_links(payload.get("test_links")),
         reviewers=sanitize_reviewers(payload.get("reviewers")),
+        gpu_verify=gpu_verify,
     )
 
 
@@ -2392,13 +2401,14 @@ def _make_verify_gate(
     if not cfg.verify_on_gpu:
         return None
     if not req.gpu_verify:
-        # A maintainer's comment-driven revision has no failure group to verify
-        # against; running the gate would only parse no node-ids and revert the
-        # requested commit. Skip it and keep the patch.
+        # A maintainer's comment-driven revision, or a /tasks caller that sent
+        # `gpu_verify: false`, has no failure group to verify against; running
+        # the gate would only parse no node-ids and revert the requested
+        # commit. Skip it and keep the patch.
         emit_fn(
             "log",
-            "GPU verify: skipped (maintainer-requested revision, no failure "
-            "group to confirm against).",
+            "GPU verify: skipped (the request opted out: no failure group to "
+            "confirm against, so the caller verifies).",
         )
         return None
     # Verify EVERY node-id in the candidate group, not just the single
@@ -3212,6 +3222,11 @@ def _maybe_reproduce_first(
       when reproduce is disabled or could not run (fail-open — the end verify gate
       still guards the PR)."""
     if not (cfg.verify_on_gpu and cfg.verify_reproduce_first):
+        return None, req
+    if not req.gpu_verify:
+        # Same GPU gate, opted out by the request. A dependency bump's failing
+        # tests fail only with the NEW version, so reproducing them at the base
+        # commit would answer not_reproduced and end the task before the LLM.
         return None, req
     block = _candidate_failure_lines(req)
     node_ids, _model, _machine = extract_verify_targets(block, cfg.verify_machine_type)
