@@ -178,6 +178,21 @@ class BuildTaskRequestTests(unittest.TestCase):
         self.assertEqual(req.base_ref, "main")
         self.assertEqual(req.branch_prefix, "serge/fix")
 
+    def test_gpu_verify_defaults_on_and_can_be_turned_off(self):
+        on = build_task_request({"instruction": "x"}, owner="a", repo="b")
+        self.assertTrue(on.gpu_verify)
+        off = build_task_request(
+            {"instruction": "x", "gpu_verify": False}, owner="a", repo="b"
+        )
+        self.assertFalse(off.gpu_verify)
+
+    def test_gpu_verify_must_be_a_boolean(self):
+        # "false" is truthy: accepting it would silently keep the gate on.
+        with self.assertRaises(TaskError):
+            build_task_request(
+                {"instruction": "x", "gpu_verify": "false"}, owner="a", repo="b"
+            )
+
     def test_instruction_required(self):
         with self.assertRaises(TaskError):
             build_task_request({"context": "x"}, owner="a", repo="b")

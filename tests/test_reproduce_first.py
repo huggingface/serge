@@ -509,6 +509,12 @@ class ReproduceRefForFollowUpTests(unittest.TestCase):
         self.assertEqual(asked, ["heads/main"])
         self.assertEqual(seen["base_sha"], "mainsha")
 
+    def test_a_request_that_opted_out_of_gpu_verify_is_not_reproduced(self) -> None:
+        bail, out, asked, seen = self._run(self._req(gpu_verify=False), NOT_REPRODUCED)
+        self.assertIsNone(bail)
+        self.assertEqual(asked, [])
+        self.assertEqual(seen, {})
+
     def test_a_follow_up_whose_pr_already_passes_costs_no_llm(self) -> None:
         req = self._req(
             mode="existing_pr", pr_number=48414, head_branch="serge/fix/itf-abc"
