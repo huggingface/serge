@@ -22,13 +22,14 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 import contextlib
 import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional
 
-from . import __version__, anchored_edits, budget, pr_links
+from . import __version__, anchored_edits, auto_merge, budget, pr_links
 from .brevity import BrevityResult, condense_patch_comments
 from .clone_cache import Checkout, CloneCache, FileChange
 from .commit_scope import describe_dropped, scope_paths
@@ -225,6 +226,12 @@ class TaskRequest:
     # blamed — and serge only forwards the request. See
     # :func:`sanitize_reviewers`.
     reviewers: tuple[str, ...] = ()
+    # Optional, from the /tasks payload: the dispatcher asks for this PR to be
+    # considered for auto-merge (reviewbot/auto_merge.py). It is the dispatcher's
+    # call because it knows the failure category and whether another open PR
+    # targets the same tests; serge then checks the patch itself. Does nothing
+    # unless TASK_AUTO_MERGE_LABEL is on.
+    auto_merge: bool = False
 
     @property
     def repo_full_name(self) -> str:
@@ -407,6 +414,10 @@ def build_task_request(
     if not isinstance(gpu_verify, bool):
         raise TaskError("gpu_verify must be a boolean")
 
+    auto_merge = payload.get("auto_merge", False)
+    if not isinstance(auto_merge, bool):
+        raise TaskError("auto_merge must be a boolean")
+
     pr_number: Optional[int] = None
     if mode == "existing_pr":
         raw = output.get("pr_number")
@@ -430,6 +441,7 @@ def build_task_request(
         test_links=pr_links.sanitize_test_links(payload.get("test_links")),
         reviewers=sanitize_reviewers(payload.get("reviewers")),
         gpu_verify=gpu_verify,
+        auto_merge=auto_merge,
     )
 
 
@@ -2517,6 +2529,42 @@ def _verification_footer(
     return "\n".join(lines)
 
 
+def _auto_merge_eligibility(
+    cfg: Config,
+    gh: GitHubClient,
+    req: TaskRequest,
+    *,
+    changes: list[FileChange],
+    parent_sha: str,
+    verdict: Optional[str],
+    emit_fn: Callable[[str, str], None],
+) -> Optional[auto_merge.Eligibility]:
+    """Whether a new PR is an auto-merge candidate; ``None`` when the feature
+    is off or the dispatcher did not ask. Fails closed: any error reading the
+    base files makes the PR an ordinary one."""
+    if not getattr(cfg, "task_auto_merge_label", False) or not req.auto_merge:
+        return None
+    try:
+        files: dict[str, tuple[Optional[str], Optional[str]]] = {}
+        for c in changes:
+            new = c.content.decode("utf-8") if c.content is not None else None
+            old = (
+                None
+                if c.status == "A"
+                else gh.get_file_contents(req.owner, req.repo, c.path, ref=parent_sha)
+            )
+            files[c.path] = (old, new)
+        result = auto_merge.evaluate(opted_in=True, files=files, verify_verdict=verdict)
+    except Exception as exc:  # noqa: BLE001 — never lose a PR over this
+        emit_fn("log", f"Auto-merge check failed, opening an ordinary PR: {exc}")
+        return None
+    if result.eligible:
+        emit_fn("log", "Auto-merge: eligible; the PR will be labelled.")
+    else:
+        emit_fn("log", "Auto-merge: not eligible: " + "; ".join(result.reasons))
+    return result
+
+
 def _commit_changes(
     cfg: Config,
     gh: GitHubClient,
@@ -2700,6 +2748,18 @@ def _commit_changes(
         verify_run_url = outcome.run_url
         verify_runs = (outcome.result or {}).get("runs")
 
+    candidate = _auto_merge_eligibility(
+        cfg,
+        gh,
+        req,
+        changes=changes,
+        parent_sha=parent_sha,
+        verdict=verdict,
+        emit_fn=emit_fn,
+    )
+    eligible_at = datetime.now(timezone.utc)
+    is_candidate = candidate is not None and candidate.eligible and not req.defer_pr
+
     if req.defer_pr:
         emit_fn("step", "awaiting_approval")
         return TaskResult(
@@ -2735,30 +2795,45 @@ def _commit_changes(
     # reviewer-assignment workflows (e.g. transformers' assign-reviewers.yml)
     # listen for; a PR born non-draft never emits that event and gets no
     # reviewers routed to it.
+    body = _decorate_body(
+        cfg,
+        plan,
+        req,
+        verification_footer=_verification_footer(
+            verify_run_url,
+            req.reproduce_run_url,
+            runs=verify_runs,
+            classification=classification,
+        ),
+        gh=gh,
+    )
+    if is_candidate:
+        body += "\n\n" + auto_merge.body_section(candidate, eligible_at)
     pr = gh.create_pull_request(
         owner,
         repo,
-        title=plan.title,
+        title=auto_merge.tagged_title(plan.title) if is_candidate else plan.title,
         head=branch,
         base=req.base_ref,
-        body=_decorate_body(
-            cfg,
-            plan,
-            req,
-            verification_footer=_verification_footer(
-                verify_run_url,
-                req.reproduce_run_url,
-                runs=verify_runs,
-                classification=classification,
-            ),
-            gh=gh,
-        ),
+        body=body,
         draft=True,
     )
     gh.mark_pull_request_ready(pr["node_id"])
     emit_fn(
         "log", f"Opened PR #{pr.get('number')} (draft->ready): {pr.get('html_url')}"
     )
+    # Label after opening: the sweeper merges only a PR carrying BOTH the label
+    # and the body marker, so a failure here leaves an ordinary PR, never a
+    # half-marked one it would act on.
+    if is_candidate and pr.get("number"):
+        if gh.add_labels(owner, repo, pr["number"], [auto_merge.LABEL]):
+            try:
+                gh.post_issue_comment(
+                    owner, repo, pr["number"], auto_merge.labelling_comment(eligible_at)
+                )
+            except Exception as exc:  # noqa: BLE001 — the body says it too
+                emit_fn("log", f"Could not post the auto-merge comment: {exc}")
+            emit_fn("log", f"Labelled PR #{pr['number']} {auto_merge.LABEL}")
     # Reviewers the dispatcher named — for the integration-failure triage, the
     # author of the commit its bisect blamed for the regression. They are the one
     # person who knows what the change was meant to do, so a fix PR that touches
