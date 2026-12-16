@@ -74,6 +74,9 @@ __all__ = [
     "expectation_key_problems",
     "hard_problems",
     "RULE_TEXT",
+    "RunnerChange",
+    "runner_key_changes",
+    "changes_outside_blocks",
 ]
 
 RUNNER_KEYS = frozenset({("cuda", 8), ("cuda", (8, 6))})
@@ -298,6 +301,117 @@ def _is_input_size(line: str) -> bool:
         and _SIZE_OF.search(line)
         and not _OUTPUT_NAME.search(line)
     )
+
+
+@dataclass
+class RunnerChange:
+    """One runner-key value a change writes, next to what it replaces."""
+
+    where: str
+    key: tuple
+    before: str | None  # the old runner value, else the (None, None) one
+    after: str
+    # Every other value already in the block before the change, by key.
+    siblings: dict
+
+    @property
+    def is_text(self) -> bool:
+        strings = _strings(self.after)
+        return bool(strings)
+
+    def drift(self) -> float | None:
+        """See :func:`_drift`; ``None`` for text or with nothing to compare.
+
+        With no old runner value and no ``(None, None)`` one (a new A10 key in a
+        block of other vendors' keys, #49040), the closest sibling of the same
+        shape stands in: a runner value that matches an existing key to within
+        drift is the same result on different hardware."""
+        if self.is_text:
+            return None
+        if self.before is not None:
+            return _drift(self.before, self.after)
+        drifts = [
+            d
+            for v in self.siblings.values()
+            if (d := _drift(v, self.after)) is not None
+        ]
+        return min(drifts) if drifts else None
+
+
+def runner_key_changes(
+    path: str, old_src: str, new_src: str
+) -> list[RunnerChange] | None:
+    """Every runner-key value ``new_src`` adds or changes; ``None`` when either
+    side does not parse. Read with :func:`expectation_key_problems`: this lists
+    *what* was written, that one says whether the *shape* is acceptable."""
+    old_blocks, new_blocks = _blocks(old_src), _blocks(new_src)
+    if old_blocks is None or new_blocks is None:
+        return None
+    old_by_scope = {b.scope: b for b in old_blocks}
+    out: list[RunnerChange] = []
+    for new in new_blocks:
+        old = old_by_scope.get(new.scope)
+        old_entries = old.entries if old is not None else {}
+        for key in RUNNER_KEYS & new.entries.keys():
+            after = new.entries[key]
+            if old_entries.get(key) == after:
+                continue
+            before = old_entries.get(key) or new.entries.get(GENERIC_KEY)
+            siblings = {k: v for k, v in old_entries.items() if k != key}
+            if old is None and GENERIC_KEY in new.entries:
+                siblings = {GENERIC_KEY: new.entries[GENERIC_KEY]}
+            out.append(
+                RunnerChange(
+                    f"`{path}` (line {new.first})", key, before, after, siblings
+                )
+            )
+    return out
+
+
+def changes_outside_blocks(old_src: str, new_src: str) -> list[str] | None:
+    """Changed lines outside every ``Expectations`` block that are not the glue
+    a literal-to-block conversion needs (the import, ``get_expectation()``), a
+    blank line or a comment; ``None`` when either side does not parse.
+
+    Unlike the ``expectation_only`` rule in :func:`expectation_key_problems`,
+    which only flags lines that read as an expected value, this flags *any*
+    code: an empty list means the change is expectations and nothing else."""
+    old_blocks, new_blocks = _blocks(old_src), _blocks(new_src)
+    if old_blocks is None or new_blocks is None:
+        return None
+    # A literal converted into a block leaves its old line behind on the old
+    # side; that line is fine when its value now sits, unchanged, under the new
+    # block's (None, None) key.
+    moved = {b.entries[GENERIC_KEY] for b in new_blocks if GENERIC_KEY in b.entries}
+    old_lines, new_lines = old_src.splitlines(), new_src.splitlines()
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    out: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        for lines, blocks, lo, is_old in (
+            (old_lines[i1:i2], old_blocks, i1, True),
+            (new_lines[j1:j2], new_blocks, j1, False),
+        ):
+            for k, ln in enumerate(lines):
+                text = ln.strip()
+                if not text or text.startswith("#") or _within(lo + k + 1, blocks):
+                    continue
+                if _GLUE.search(ln) or text in ("(", ")", "),", "import (", "from"):
+                    continue
+                if is_old and _assigned_value(text) in moved:
+                    continue
+                out.append(text)
+    return out
+
+
+def _assigned_value(line: str) -> str | None:
+    """``ast.unparse`` of the right-hand side of a one-line assignment."""
+    try:
+        node = ast.parse(line).body[0]
+    except (SyntaxError, IndexError):
+        return None
+    return ast.unparse(node.value) if isinstance(node, ast.Assign) else None
 
 
 def _within(line: int, blocks: list[_Block]) -> bool:

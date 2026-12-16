@@ -309,6 +309,33 @@ class GitHubClient:
         r.raise_for_status()
         return r.json()
 
+    def add_labels(
+        self, owner: str, repo: str, number: int, labels: Sequence[str]
+    ) -> bool:
+        """Add labels to an issue or PR. Fail-soft like :meth:`request_reviewers`:
+        returns False (and logs) instead of raising, so a published PR is never
+        lost over a label."""
+        try:
+            r = self.session.post(
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{number}/labels",
+                json={"labels": list(labels)},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            log.warning("could not label %s/%s#%s: %s", owner, repo, number, exc)
+            return False
+        if not r.ok:
+            log.warning(
+                "could not label %s/%s#%s: %s %s",
+                owner,
+                repo,
+                number,
+                r.status_code,
+                r.text[:200],
+            )
+            return False
+        return True
+
     def close_pull_request(
         self, owner: str, repo: str, number: int, *, body: Optional[str] = None
     ) -> dict:
