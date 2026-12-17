@@ -99,6 +99,21 @@ def should_retry(verdict: str) -> bool:
     return verdict in _RETRYABLE
 
 
+def _failure_change(entry: dict) -> str:
+    """Only carry a pair of exception names from a workflow artifact into Markdown."""
+    value = entry.get("failure_changed")
+    if (
+        entry.get("baseline") in ("failed", "error")
+        and entry.get("patched") in ("failed", "error")
+        and isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z_]\w{0,63} → [A-Za-z_]\w{0,63}", value, re.ASCII)
+    ):
+        before, after = value.split(" → ")
+        if before != after:
+            return value
+    return ""
+
+
 @dataclass
 class VerifyOutcome:
     verdict: str
@@ -110,6 +125,16 @@ class VerifyOutcome:
     @property
     def is_fixed(self) -> bool:
         return self.verdict == FIXED
+
+    @property
+    def failure_changes(self) -> tuple[str, ...]:
+        """Distinct changes for the group; the job report keeps the per-test detail."""
+        changes = (
+            _failure_change(entry)
+            for entry in (self.result or {}).get("targeted") or []
+            if isinstance(entry, dict)
+        )
+        return tuple(dict.fromkeys(change for change in changes if change))
 
 
 def _looks_like_nodeid(token: str) -> bool:
@@ -500,15 +525,14 @@ def verdict_summary(outcome: VerifyOutcome) -> dict[str, Any]:
     store keeps this row for the life of the job.
     """
     result = outcome.result or {}
-    targeted = [
-        {
-            "nodeid": entry.get("nodeid"),
-            "baseline": entry.get("baseline"),
-            "patched": entry.get("patched"),
-        }
-        for entry in (result.get("targeted") or [])
-        if isinstance(entry, dict)
-    ]
+    targeted = []
+    for entry in result.get("targeted") or []:
+        if not isinstance(entry, dict):
+            continue
+        row = {key: entry.get(key) for key in ("nodeid", "baseline", "patched")}
+        if change := _failure_change(entry):
+            row["failure_changed"] = change
+        targeted.append(row)
     return {
         "mode": result.get("mode") or "",
         "verdict": outcome.verdict,

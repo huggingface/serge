@@ -203,7 +203,7 @@ class _VerdictGH:
         self.deleted.append(ref)
 
     def create_pull_request(self, owner, repo, *, title, head, base, body, draft=False):
-        self.created_pr = {"head": head}
+        self.created_pr = {"head": head, "body": body}
         return {"number": 99, "html_url": "u", "node_id": "n"}
 
     def mark_pull_request_ready(self, node_id):
@@ -242,6 +242,49 @@ def _commit(mode, verdict, monkeypatch, defer_pr=False):
         verify=lambda parent, candidate: verify.VerifyOutcome(verdict=verdict),
     )
     return result, gh
+
+
+def test_changed_failure_reaches_recap_and_only_a_later_fixed_pr(monkeypatch):
+    from reviewbot.clone_cache import FileChange
+
+    change = "OutOfMemoryError → AssertionError"
+    row = {
+        "nodeid": "x.py::t",
+        "baseline": "failed",
+        "patched": "failed",
+        "failure_changed": change,
+    }
+    red = verify.VerifyOutcome(verdict="not_fixed", result={"targeted": [row, row]})
+    green = verify.VerifyOutcome(verdict="fixed", run_url="https://example.org/run")
+    outcomes = iter([red, green])
+    gh = _VerdictGH()
+    results = []
+
+    def publish(cfg, client, req, plan, **kwargs):
+        result = tasks._commit_changes(
+            _full_cfg(),
+            gh,
+            req,
+            plan=plan,
+            changes=[FileChange(path="a.txt", status="M", content=b"x", mode="100644")],
+            job_id=kwargs["job_id"],
+            emit_fn=kwargs["emit"],
+            verify=lambda *_: next(outcomes),
+        )
+        results.append(result)
+        return result
+
+    _install(monkeypatch, [])
+    monkeypatch.setattr(tasks, "publish_task", publish)
+    monkeypatch.setattr(tasks, "post_task_pr_created_notification", lambda **kw: None)
+    result, _ = _call(_cfg(on_gpu=True))
+    # The tracking issue takes only the first line from the task status.
+    assert results[0].to_json()["message"].splitlines()[0].count(change) == 1
+    assert results[0].no_change and results[0].verify_verdict == "not_fixed"
+    assert len(gh.deleted) == 1
+    assert result.verify_verdict == "fixed"
+    assert gh.created_pr["body"].count(change) == 1
+    assert "Earlier" in gh.created_pr["body"]
 
 
 def test_new_pr_records_the_verdict_that_let_it_publish(monkeypatch):
