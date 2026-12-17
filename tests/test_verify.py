@@ -643,3 +643,23 @@ def test_gate_verifies_every_node_id_in_the_group_not_just_one_bullet():
     node_ids = verify.extract_verify_targets(captured["block_lines"], "default")[0]
     assert any("test_model_integration_forward" in n for n in node_ids)
     assert any("test_model_integration_batched_generate" in n for n in node_ids)
+
+
+def test_summary_preserves_only_well_formed_failure_changes():
+    change = "OutOfMemoryError → AssertionError"
+    row = {"nodeid": "x.py::t", "baseline": "failed", "patched": "failed"}
+    entries = [
+        {**row, "failure_changed": value}
+        for value in (
+            change,
+            None,
+            [],
+            "ValueError → @invalid",
+            change + "\nextra",
+            "TypeError → TypeError",
+        )
+    ]
+    outcome = verify.VerifyOutcome(verdict="not_fixed", result={"targeted": entries})
+    tests = verify.verdict_summary(outcome)["targeted"]
+    assert tests[0] == entries[0]
+    assert tests[1:] == [row] * 5

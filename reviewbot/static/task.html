@@ -288,7 +288,8 @@
           const v = t[key];
           if (v == null) { cells.push('<td class="muted">—</td>'); continue; }
           const ok = v === "green";
-          cells.push(`<td class="outcome ${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"} ${esc(v)}</td>`);
+          const change = key === "patched" && t.failure_changed ? ` (${esc(t.failure_changed)})` : "";
+          cells.push(`<td class="outcome ${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"} ${esc(v)}${change}</td>`);
         }
         return `<tr>${cells.join("")}</tr>`;
       });

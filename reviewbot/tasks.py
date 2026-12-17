@@ -277,6 +277,8 @@ class TaskPlan:
     # own list of plain strings so it survives any copy of the plan: when it is
     # non-empty and TASK_EXPECTATION_HARD_BLOCK is on, publish_task opens no PR.
     expectation_hard_problems: list[str] = field(default_factory=list)
+    # Earlier failed attempts for this candidate, not the patch being published.
+    prior_failure_changes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -310,6 +312,8 @@ class TaskResult:
     # so unlike ``verify_tracebacks`` it does travel in ``to_json``, which is
     # how it reaches serge from a per-task runner pod.
     session: dict[str, Any] = field(default_factory=dict)
+    # Passed to a later attempt, not part of the public task result.
+    verify_failure_changes: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -2257,6 +2261,9 @@ def _decorate_body(
     # the serge footer (not tacked on after them).
     if verification_footer:
         body += f"\n{verification_footer}"
+        if plan.prior_failure_changes:
+            changes = ", ".join(plan.prior_failure_changes[:3])
+            body += f"\n- **Earlier failed attempts:** {changes}."
     # A shape problem the correction budget could not fix
     # (reviewbot/expectation_keys.py). The PR still opens, because a human may
     # judge the value fine, but the reviewer is told before reading the diff.
@@ -2347,10 +2354,11 @@ def _verify_failure_message(outcome: VerifyOutcome) -> str:
         "no_result": "the GPU verify workflow produced no result artifact",
     }
     reason = reasons.get(outcome.verdict, outcome.verdict)
-    lines = [
-        f"GPU verification did not confirm the fix (`{outcome.verdict}`): {reason}.",
-        "No PR was opened.",
-    ]
+    first = f"GPU verification did not confirm the fix (`{outcome.verdict}`): {reason}."
+    # The tracking issue only keeps the first sentence of the first line.
+    if changes := outcome.failure_changes:
+        first = f"Failure changed: {', '.join(changes[:3])}; {reason}."
+    lines = [first, "No PR was opened."]
     if outcome.run_url:
         lines.append(f"Verify run: {outcome.run_url}")
     if outcome.detail:
@@ -2740,6 +2748,7 @@ def _commit_changes(
                 no_change=True,
                 commit_sha=commit_sha,
                 message=_verify_failure_message(outcome),
+                verify_failure_changes=outcome.failure_changes,
                 verify_verdict=outcome.verdict,
                 verify_tracebacks=outcome.tracebacks,
                 expectation_only=classification.expectation_only,
@@ -3452,6 +3461,7 @@ def prepare_and_publish_candidate(
 
     rounds = cfg.verify_max_rounds if cfg.verify_on_gpu else 0
     req_i = candidate_req
+    prior_changes: tuple[str, ...] = ()
     result: Optional[TaskResult] = None
     # One memo for the whole job, so the two lookups keyed on the original
     # failing tests run once rather than once per round (see _history_notes).
@@ -3472,6 +3482,7 @@ def prepare_and_publish_candidate(
             chunk_callback=emit,
             history_cache=history_cache,
         )
+        plan.prior_failure_changes = prior_changes
         session = merge_session_records(session, plan.session)
         try:
             result = publish_task(
@@ -3507,6 +3518,10 @@ def prepare_and_publish_candidate(
                 "log",
                 f"GPU verify: {result.verify_verdict}; re-prompting with tracebacks "
                 f"(round {attempt + 2}/{rounds + 1})",
+            )
+            # Keep the diagnostic for the PR, separate from the model context.
+            prior_changes = tuple(
+                dict.fromkeys(prior_changes + result.verify_failure_changes)
             )
             req_i = _with_verify_feedback(
                 candidate_req,
