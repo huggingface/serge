@@ -10,7 +10,9 @@ from reviewbot.attempts import (
     change_signature,
     find_repeat,
     format_attempts,
+    format_failure_change,
     format_repeat_feedback,
+    raised_exceptions,
 )
 from reviewbot.clone_cache import Checkout, CloneCache, FileChange
 from reviewbot.prompts import CONTEXT_TAIL_RESERVE_CHARS
@@ -208,3 +210,50 @@ def test_gate_accepts_a_new_change_after_a_repeat(repo, monkeypatch):
     _validate(repo, "x = 1", monkeypatch, report, attempts)
     assert _validate(repo, "x = 2", monkeypatch, report, attempts) == (None, True)
     assert report["repeats_attempt"] == 0
+
+
+# ── A failure that changed kind ─────────────────────────────────────────────
+
+CRASH = "E   AttributeError: no attribute 'x'\nsrc/a.py:313: AttributeError"
+MISMATCH = "E   AssertionError: not close\ntests/t.py:363: AssertionError"
+
+
+def test_raised_exceptions_reads_the_line_that_closes_the_traceback():
+    oom = "src/a.py:1: in f\n    g()\nsrc/b.py:15: torch.OutOfMemoryError"
+    # The verify report appends the compared values after the closing line.
+    compared = f"{MISMATCH}\n\nCompared values, in full:\nactual = [1.0]"
+    assert raised_exceptions({"a": oom, "b": compared, "c": "", "d": "cut"}) == {
+        "a": "OutOfMemoryError",
+        "b": "AssertionError",
+    }
+
+
+def test_failure_change_only_when_a_crash_became_an_assertion():
+    crash, mismatch = {"t": "AttributeError"}, {"t": "AssertionError"}
+    text = format_failure_change(crash, mismatch)
+    assert "`AttributeError`" in text and '("cuda", 8)' in text
+    assert "Never record it" in text
+    assert format_failure_change(mismatch, mismatch) == ""
+    assert format_failure_change(crash, crash) == ""
+    assert format_failure_change(crash, {"t": "TypeError"}) == ""
+    # The out-of-memory guidance says to leave expected values alone.
+    assert format_failure_change({"t": "OutOfMemoryError"}, mismatch) == ""
+    # Nothing known about the original failure: say nothing.
+    assert format_failure_change({}, mismatch) == ""
+    assert format_failure_change(crash, {"other": "AssertionError"}) == ""
+
+
+def test_retry_request_puts_the_change_in_the_instruction():
+    req = tasks.TaskRequest(
+        "o", "r", "main", "Fix it.", "ctx", reproduced_exceptions={"t": "TypeError"}
+    )
+    changed = tasks._retry_request(
+        req, _res("not_fixed", tracebacks={"t": MISMATCH}), [_attempt()]
+    )
+    assert changed.instruction.startswith("Fix it.\n\n── The failure has changed")
+    assert "Attempt 1" in changed.context
+    same = tasks._retry_request(
+        req, _res("not_fixed", tracebacks={"t": CRASH}), [_attempt()]
+    )
+    assert same.instruction == "Fix it."
+    assert req.instruction == "Fix it."

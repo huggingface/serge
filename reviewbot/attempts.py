@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .clone_cache import FileChange
+from .expectation_keys import RULE_TEXT
 
 
 @dataclass(frozen=True)
@@ -141,4 +143,59 @@ def format_repeat_feedback(attempt: Attempt) -> str:
             "breaking the ones that passed. If you cannot find one, return an empty "
             "`edits` list and say why in `body`.",
         ]
+    )
+
+
+# How pytest closes a traceback: `path/to/file.py:363: AssertionError`.
+_RAISED = re.compile(r"^\S+:\d+: (?:\w+\.)*(\w+)\s*$", re.MULTILINE)
+
+
+def raised_exceptions(tracebacks: Mapping[str, str]) -> dict[str, str]:
+    """Node-id -> the exception that ended the test. Tests whose traceback does
+    not name one are left out."""
+    raised = {node: _RAISED.findall(tb or "") for node, tb in tracebacks.items()}
+    return {node: names[-1] for node, names in raised.items() if names}
+
+
+def format_failure_change(before: Mapping[str, str], now: Mapping[str, str]) -> str:
+    """Guidance for a retry whose earlier patch turned a crash into a failed
+    assertion, or ``""``. Both arguments come from :func:`raised_exceptions`.
+
+    The dispatcher picks its failure-mode guidance from the original failure, so
+    without this the retry is still told how to fix an error that is gone. Four
+    BLT jobs in December 2026 fixed an AttributeError, then searched the library
+    for the cause of a rounding difference until the input-token cap.
+
+    Out-of-memory failures are left alone: their guidance already covers this case
+    and says to report the mismatch, not to change the expected values.
+    """
+    crashes = sorted(
+        {
+            before[node]
+            for node, name in now.items()
+            if name == "AssertionError"
+            and before.get(node, "AssertionError")
+            not in ("AssertionError", "OutOfMemoryError")
+        }
+    )
+    if not crashes:
+        return ""
+    names = ", ".join(f"`{name}`" for name in crashes)
+    return (
+        "── The failure has changed since this task was written ──\n"
+        f"An earlier patch got past the original {names}, and the test now fails on "
+        "an assertion. Any failure-mode guidance above, and the triage note in the "
+        "report, describe the original error only. Your patch must still fix that "
+        "error. For the assertion that fails now:\n"
+        "  - Compare the actual and expected values first. When every numeric "
+        "difference is within about a percent of the largest expected value, that is "
+        "normal between GPU generations and has no cause to find in the source. Do "
+        "not search for one: record the new values as described below.\n"
+        "  - A larger difference, a different shape or length, or generated text that "
+        "repeats itself, changes language or ignores the input means the output is "
+        "wrong. Never record it. Find the cause, or return no patch and say what "
+        "looks broken.\n"
+        "  - Copy new values from the report. If it does not show all the values you "
+        "need, return no patch and say which are missing.\n"
+        f"  - For the expected values: {RULE_TEXT}"
     )

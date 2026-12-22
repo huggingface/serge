@@ -35,7 +35,9 @@ from .attempts import (
     change_signature,
     find_repeat,
     format_attempts,
+    format_failure_change,
     format_repeat_feedback,
+    raised_exceptions,
 )
 from .brevity import BrevityResult, condense_patch_comments
 from .clone_cache import Checkout, CloneCache, FileChange
@@ -222,6 +224,8 @@ class TaskRequest:
     # confirmed the failure at the base commit. Surfaced in the PR body as the
     # "failed before" evidence.
     reproduce_run_url: Optional[str] = None
+    # Set with it: node-id -> the exception each test raised at the base commit.
+    reproduced_exceptions: dict[str, str] = field(default_factory=dict)
     # Optional, from the /tasks payload: node-id → [{label, url}] links to where
     # the dispatcher observes each failing test (a dashboard, a run page). serge
     # renders them in the PR body and knows nothing about what they point at —
@@ -3178,6 +3182,26 @@ def _with_verify_feedback(req: TaskRequest, feedback: str) -> TaskRequest:
     return dataclasses.replace(req, context=f"{req.context}\n\n{feedback}")
 
 
+def _retry_request(
+    req: TaskRequest,
+    result: TaskResult,
+    attempts: Sequence[Attempt],
+    max_chars: int = 32000,
+) -> TaskRequest:
+    """The request for the next round: ``req`` plus what the GPU said about the
+    earlier ones. When the failure has changed kind, the instruction says so: its
+    own guidance was written for the original error."""
+    retry = _with_verify_feedback(
+        req, _format_retry_feedback(result, attempts, max_chars=max_chars)
+    )
+    change = format_failure_change(
+        req.reproduced_exceptions, raised_exceptions(result.verify_tracebacks)
+    )
+    if not change:
+        return retry
+    return dataclasses.replace(retry, instruction=f"{retry.instruction}\n\n{change}")
+
+
 # ---------------------------------------------------------------------------
 # Reproduce-first: confirm the failure on GPU BEFORE investigating, classify it,
 # and seed the LLM with the real traceback. See docs/plans/serge-reproduce-first.
@@ -3478,7 +3502,11 @@ def _maybe_reproduce_first(
             outcome, classification, max_chars=cfg.reproduce_block_chars
         ),
     )
-    seeded = dataclasses.replace(seeded, reproduce_run_url=outcome.run_url)
+    seeded = dataclasses.replace(
+        seeded,
+        reproduce_run_url=outcome.run_url,
+        reproduced_exceptions=raised_exceptions(outcome.tracebacks),
+    )
     return None, seeded
 
 
@@ -3592,11 +3620,8 @@ def prepare_and_publish_candidate(
                     detail=result.verify_detail,
                 )
             )
-            req_i = _with_verify_feedback(
-                candidate_req,
-                _format_retry_feedback(
-                    result, rejected, max_chars=cfg.reproduce_block_chars
-                ),
+            req_i = _retry_request(
+                candidate_req, result, rejected, max_chars=cfg.reproduce_block_chars
             )
             continue
         return result

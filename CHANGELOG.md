@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A GPU-verify retry is told when the failure has changed.** If an earlier patch
+  turned a crash into a failed assertion, the next round's instruction says that
+  the original guidance covers the first error only, and gives the rules for
+  expected values. It used to keep looking for a library bug.
 - **A GPU-verify retry sees its earlier attempts.** The next round now gets every
   rejected diff from this job with the tests each one passed and failed, ahead of
   the latest tracebacks. It used to be told "do not repeat the same change"

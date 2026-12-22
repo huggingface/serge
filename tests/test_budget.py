@@ -265,7 +265,7 @@ def test_verify_retry_round_is_skipped_when_the_budget_cannot_cover_it(monkeypat
     tasks.prepare_and_publish_candidate(
         cfg,
         object(),
-        types.SimpleNamespace(),
+        types.SimpleNamespace(reproduced_exceptions={}),
         checkout=types.SimpleNamespace(path="/tmp/x"),
         clone_cache=types.SimpleNamespace(reset_worktree=lambda c: None),
         existing_diff=None,
@@ -280,7 +280,7 @@ def test_verify_retry_round_is_skipped_when_the_budget_cannot_cover_it(monkeypat
     tasks.prepare_and_publish_candidate(
         cfg,
         object(),
-        types.SimpleNamespace(),
+        types.SimpleNamespace(reproduced_exceptions={}),
         checkout=types.SimpleNamespace(path="/tmp/x"),
         clone_cache=types.SimpleNamespace(reset_worktree=lambda c: None),
         existing_diff=None,
