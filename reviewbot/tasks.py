@@ -27,9 +27,16 @@ import contextlib
 import subprocess
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from . import __version__, anchored_edits, auto_merge, budget, pr_links
+from .attempts import (
+    Attempt,
+    change_signature,
+    find_repeat,
+    format_attempts,
+    format_repeat_feedback,
+)
 from .brevity import BrevityResult, condense_patch_comments
 from .clone_cache import Checkout, CloneCache, FileChange
 from .commit_scope import describe_dropped, scope_paths
@@ -277,6 +284,12 @@ class TaskPlan:
     # own list of plain strings so it survives any copy of the plan: when it is
     # non-empty and TASK_EXPECTATION_HARD_BLOCK is on, publish_task opens no PR.
     expectation_hard_problems: list[str] = field(default_factory=list)
+    # What the validated worktree changes, ignoring formatting and comments
+    # (reviewbot/attempts.py). Empty when no in-loop gate prepared a worktree.
+    signature: str = ""
+    # Number of the rejected attempt this patch still repeats after the agent
+    # was told so once; 0 when the patch is new.
+    repeats_attempt: int = 0
 
 
 @dataclass
@@ -298,6 +311,9 @@ class TaskResult:
     # to the next LLM round. Not persisted in ``to_json`` (tracebacks are large).
     verify_verdict: Optional[str] = None
     verify_tracebacks: dict[str, str] = field(default_factory=dict)
+    # The verdict artifact behind ``verify_verdict``: per-test outcomes for the
+    # next round's attempt history. Not persisted, like the tracebacks.
+    verify_detail: dict[str, Any] = field(default_factory=dict)
     # True when the patch changed only expected values in test files, so the GPU
     # verdict above is circular and must not be reported as confidence — see
     # :mod:`reviewbot.expectation_guard`. Travels in ``to_json`` because the
@@ -982,6 +998,7 @@ def _validate_patch(
     llm: Optional[ChatCompletionClient] = None,
     brevity_chats: Optional[list] = None,
     report: Optional[dict[str, Any]] = None,
+    rejected_attempts: Sequence[Attempt] = (),
 ) -> tuple[Optional[str], bool]:
     """Validate the model's final answer by applying its patch to a clean
     worktree and running the repo normalizer.
@@ -998,6 +1015,7 @@ def _validate_patch(
 
     ``report``, when given, is stamped with ``rejection``: ``"apply"`` when
     ``git apply`` refused the patch, ``"normalize"`` when the normalizer did, and
+    ``"duplicate"`` when the change repeats one of ``rejected_attempts``, and
     ``""`` when the answer is accepted. The caller needs the distinction because
     the two want different correction turns — a normalizer rejection carries its
     own reason in the feedback, an apply rejection needs the repo re-read.
@@ -1011,6 +1029,8 @@ def _validate_patch(
         # never outlive the answer it came from.
         report["patch"] = ""
         report["expectation_problems"] = []
+        report["signature"] = ""
+        report["repeats_attempt"] = 0
 
     try:
         result = _extract_json(content, _TASK_JSON_KEYS)
@@ -1190,6 +1210,26 @@ def _validate_patch(
         if report is not None:
             report["rejection"] = "normalize"
         return msg, False
+
+    if report is not None:
+        clone_cache.stage_all(checkout)
+        signature = change_signature(clone_cache.collect_changes(checkout))
+        report["signature"] = signature
+        repeated = find_repeat(signature, rejected_attempts)
+        if repeated is not None:
+            # Cleared by the next answer. If it stays set, because the agent
+            # repeats itself or has no correction left, the caller ends the job.
+            report["repeats_attempt"] = repeated.number
+            if not report.get("duplicate_reported"):
+                report["duplicate_reported"] = True
+                report["rejection"] = "duplicate"
+                clone_cache.reset_worktree(checkout)
+                emit(
+                    "log",
+                    f"Patch repeats rejected attempt {repeated.number}; sending it "
+                    "back without a GPU run.",
+                )
+                return format_repeat_feedback(repeated), False
 
     emit("log", "Patch validated; normalizer is clean.")
     if report is not None:
@@ -1849,6 +1889,7 @@ def prepare_task(
     existing_diff: Optional[str] = None,
     chunk_callback: Optional[Callable[[str, str], None]] = None,
     history_cache: Optional[HistoryCache] = None,
+    rejected_attempts: Sequence[Attempt] = (),
 ) -> TaskPlan:
     """Run the agentic loop (read-only browse tools rooted at the checkout)
     and return the LLM's proposed patch + PR meta. ``cfg.repo_checkout_path``
@@ -1973,6 +2014,7 @@ def prepare_task(
             llm=llm,
             brevity_chats=brevity_chats,
             report=outcome,
+            rejected_attempts=rejected_attempts,
         )
         outcome["prepared"] = prepared
         return feedback
@@ -2001,7 +2043,9 @@ def prepare_task(
                 # it re-guesses the context it got wrong. Three prod tasks died
                 # that way on 2026-09-16/17, each having re-guessed three times.
                 None
-                if outcome.get("rejection") == "apply"
+                # A repeat of a rejected attempt needs a new idea, so it keeps
+                # its tools too.
+                if outcome.get("rejection") in ("apply", "duplicate")
                 else _task_validation_retry_messages(
                     repo_full_name=req.repo_full_name,
                     base_ref=req.base_ref,
@@ -2104,6 +2148,8 @@ def prepare_task(
             outcome.get("expectation_problems") or []
         ),
         guidance_note=guidance.pr_section() if guidance is not None else "",
+        signature=str(outcome.get("signature") or "") if outcome["prepared"] else "",
+        repeats_attempt=int(outcome.get("repeats_attempt") or 0),
     )
 
 
@@ -2654,6 +2700,7 @@ def _commit_changes(
                     message=_verify_failure_message(outcome),
                     verify_verdict=outcome.verdict,
                     verify_tracebacks=outcome.tracebacks,
+                    verify_detail=outcome.result or {},
                     expectation_only=classification.expectation_only,
                     expectation_note=classification.reason(),
                 )
@@ -2742,6 +2789,7 @@ def _commit_changes(
                 message=_verify_failure_message(outcome),
                 verify_verdict=outcome.verdict,
                 verify_tracebacks=outcome.tracebacks,
+                verify_detail=outcome.result or {},
                 expectation_only=classification.expectation_only,
                 expectation_note=classification.reason(),
             )
@@ -3099,7 +3147,10 @@ def _format_verify_feedback(result: TaskResult, max_chars: int = 32000) -> str:
         "repeat the same change; use the tracebacks to find the real cause.",
         "",
     ]
-    shown = list(result.verify_tracebacks.items())[:5]
+    # Fewer tracebacks rather than thinner ones when the block is small: the
+    # MIN_TB_CHARS floor would otherwise overrun ``max_chars``.
+    limit = max(1, min(5, max_chars // MIN_TB_CHARS))
+    shown = list(result.verify_tracebacks.items())[:limit]
     per_tb = _tb_budget(len(shown), max_chars)
     for nodeid, tb in shown:
         lines.append(f"### {nodeid}")
@@ -3108,6 +3159,17 @@ def _format_verify_feedback(result: TaskResult, max_chars: int = 32000) -> str:
         lines.append("```")
         lines.append("")
     return "\n".join(lines).rstrip()
+
+
+def _format_retry_feedback(
+    result: TaskResult, attempts: Sequence[Attempt], max_chars: int = 32000
+) -> str:
+    """The whole retry block: every rejected attempt so far, then the latest
+    attempt's tracebacks. Both share ``max_chars``, because the block has to fit
+    ``prompts.CONTEXT_TAIL_RESERVE_CHARS``."""
+    history = format_attempts(attempts, max_chars // 3)
+    feedback = _format_verify_feedback(result, max_chars=max_chars - len(history))
+    return f"{history}\n\n{feedback}" if history else feedback
 
 
 def _with_verify_feedback(req: TaskRequest, feedback: str) -> TaskRequest:
@@ -3459,6 +3521,9 @@ def prepare_and_publish_candidate(
     # Every round runs a fresh agent loop with its own budget; the job-level
     # bill is their sum, so fold each one in as it completes.
     session: dict[str, Any] = {}
+    # Every candidate the GPU rejected in this job. A retry starts from a clean
+    # worktree and a new conversation, so this is all it knows of earlier rounds.
+    rejected: list[Attempt] = []
     for attempt in range(rounds + 1):
         if attempt > 0:
             # Start each retry from a pristine worktree.
@@ -3471,8 +3536,18 @@ def prepare_and_publish_candidate(
             existing_diff=existing_diff,
             chunk_callback=emit,
             history_cache=history_cache,
+            rejected_attempts=rejected,
         )
         session = merge_session_records(session, plan.session)
+        if result is not None and plan.repeats_attempt:
+            emit(
+                "log",
+                f"Patch repeats rejected attempt {plan.repeats_attempt} again; "
+                "stopping without another GPU run.",
+            )
+            clone_cache.reset_worktree(checkout)
+            result.session = session
+            return result
         try:
             result = publish_task(
                 cfg,
@@ -3508,9 +3583,20 @@ def prepare_and_publish_candidate(
                 f"GPU verify: {result.verify_verdict}; re-prompting with tracebacks "
                 f"(round {attempt + 2}/{rounds + 1})",
             )
+            rejected.append(
+                Attempt.from_verdict(
+                    number=attempt + 1,
+                    patch=plan.patch,
+                    signature=plan.signature,
+                    verdict=result.verify_verdict or "",
+                    detail=result.verify_detail,
+                )
+            )
             req_i = _with_verify_feedback(
                 candidate_req,
-                _format_verify_feedback(result, max_chars=cfg.reproduce_block_chars),
+                _format_retry_feedback(
+                    result, rejected, max_chars=cfg.reproduce_block_chars
+                ),
             )
             continue
         return result

@@ -248,8 +248,7 @@ def test_verify_retry_round_is_skipped_when_the_budget_cannot_cover_it(monkeypat
         tasks,
         "prepare_task",
         lambda *a, **k: (
-            prepared.append(1)
-            or types.SimpleNamespace(session={}, patch="x", title="t", body="b")
+            prepared.append(1) or tasks.TaskPlan(patch="x", title="t", body="b")
         ),
     )
 
