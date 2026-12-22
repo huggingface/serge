@@ -177,6 +177,17 @@ running past the point where its own patch can still be normalized and pushed.
 The budget is armed only inside a runner pod, so the legacy in-process worker
 (`TASK_EXECUTION=inprocess`) is unbounded exactly as before.
 
+## What a GPU-verify retry knows
+
+Each retry round starts from a clean worktree and a new conversation. Its context
+carries every patch the GPU rejected earlier in the job, with the tests each one
+passed and failed, then the latest tracebacks. Both share `REPRODUCE_BLOCK_CHARS`.
+
+A patch that makes the same change as a rejected one is not run again. Python
+files are compared without formatting or comments. The agent is told once and can
+correct itself; if it returns the same change, the job ends with the earlier
+verdict.
+
 ## What the PR body says
 
 serge wraps the model's explanation in the evidence a reviewer needs to judge it
