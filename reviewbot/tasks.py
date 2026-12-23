@@ -44,7 +44,8 @@ from .clone_cache import Checkout, CloneCache, FileChange
 from .commit_scope import describe_dropped, scope_paths
 from .compression import MessageCompressor
 from .config import Config
-from .expectation_guard import PatchClassification, classify_patch
+from .expectation_guard import PatchClassification, classify_patch, is_test_path
+from .expected_values import Rewritten, is_value_only, rewritten_expectations
 from .expectation_keys import RULE_TEXT as _EXPECTATION_RULE_TEXT
 from .expectation_keys import expectation_key_problems, hard_problems
 from .github_client import SERGE_GIT_EMAIL, GitHubClient
@@ -2527,11 +2528,81 @@ def _make_verify_gate(
     return _gate
 
 
+def _rewritten_values(
+    cfg: Config,
+    gh: GitHubClient,
+    req: TaskRequest,
+    changes: list[FileChange],
+    classification: PatchClassification,
+    emit_fn: Callable[[str, str], None],
+) -> list[Rewritten]:
+    """The scopes whose expected values this change rewrites, or ``[]`` when
+    ``TASK_CLAIM_PER_TEST`` is off. Marks ``classification`` expectation-only when
+    the change is nothing but ``Expectations`` blocks. An unreadable base file
+    never costs the PR: it is logged and the whole-patch answer stands."""
+    if not getattr(cfg, "task_claim_per_test", False):
+        return []
+    ref = req.head_branch if req.mode == "existing_pr" else req.base_ref
+    files: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    try:
+        for c in changes:
+            if not is_test_path(c.path):
+                continue
+            old = (
+                None
+                if c.status == "A"
+                else gh.get_file_contents(req.owner, req.repo, c.path, ref=ref)
+            )
+            new = c.content.decode("utf-8") if c.content is not None else None
+            files[c.path] = (old, new)
+        rewritten = rewritten_expectations(files)
+    except Exception as exc:  # noqa: BLE001 — never lose a PR over its wording
+        emit_fn("log", f"Could not compare expected values: {exc}")
+        return []
+    if rewritten and not classification.source_files and is_value_only(files):
+        classification.expectation_only = True
+    for r in rewritten:
+        if r.prompt_only:
+            emit_fn(
+                "log",
+                f"{r.scope}: the new expected text is only the prompt "
+                f"({', '.join(map(repr, r.prompt_only))}).",
+            )
+    return rewritten
+
+
+def _partial_claim(rewritten: Sequence[Rewritten], targets: Sequence[str]) -> list[str]:
+    """What a green run shows when the patch also changed expected values."""
+    changed = [t for t in targets if any(r.covers(t) for r in rewritten)]
+    kept = [t for t in targets if t not in changed]
+    lines = [
+        "### ⚠️ Partly verified: this patch also changed expected values",
+        "The targeted tests pass on GPU with this patch, but it rewrote what some "
+        "of them check. For those, the run shows that the new values match the "
+        "current output, **not that the output is right**.",
+        "",
+    ]
+    lines += [f"- New expected values: `{t}`" for t in changed]
+    if not changed:
+        lines += [f"- New expected values: `{r.path}` {r.scope}" for r in rewritten]
+    lines += [f"- Expected values unchanged: `{t}`" for t in kept]
+    for r in rewritten:
+        if r.prompt_only:
+            shown = ", ".join(f"`{p}`" for p in r.prompt_only[:3])
+            lines.append(
+                f"- `{r.scope}` now expects only its own prompt ({shown}): the "
+                "model produced no visible text, so this value checks nothing."
+            )
+    return lines
+
+
 def _verification_footer(
     verify_run_url: Optional[str],
     reproduce_run_url: Optional[str],
     runs: Optional[int] = None,
     classification: Optional[PatchClassification] = None,
+    rewritten: Sequence[Rewritten] = (),
+    targets: Sequence[str] = (),
 ) -> str:
     """Provenance appended to the PR body: serge ran the targeted ``@slow`` tests
     on GPU and opened this PR only after they passed with the patch. Links the
@@ -2564,6 +2635,8 @@ def _verification_footer(
             "the tests were re-run after the patch rewrote what they assert, so "
             "they pass by construction. Judge the new value on its merits.",
         ]
+    elif rewritten:
+        lines = ["", "---", *_partial_claim(rewritten, targets)]
     else:
         lines = [
             "",
@@ -2641,6 +2714,7 @@ def _commit_changes(
     # Decided from the committed file list, not just the proposed diff — the
     # normalizer can add a regenerated source file the patch never mentions.
     classification = classify_patch(plan.patch, changed_files=changed_files)
+    rewritten = _rewritten_values(cfg, gh, req, changes, classification, emit_fn)
     if classification.expectation_only:
         emit_fn(
             "log",
@@ -2836,6 +2910,8 @@ def _commit_changes(
                         req.reproduce_run_url,
                         runs=verify_runs,
                         classification=classification,
+                        rewritten=rewritten,
+                        targets=_failing_node_ids(req),
                     ),
                     gh=gh,
                 ),
@@ -2856,6 +2932,8 @@ def _commit_changes(
             req.reproduce_run_url,
             runs=verify_runs,
             classification=classification,
+            rewritten=rewritten,
+            targets=_failing_node_ids(req),
         ),
         gh=gh,
     )
