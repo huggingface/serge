@@ -125,6 +125,7 @@ def _install(monkeypatch, *, repro_outcome, classify_result=None):
     def fake_prepare(cfg, req, **kwargs):
         rec["prepare_contexts"].append(req.context)
         rec["reproduce_run_url"] = req.reproduce_run_url
+        rec["reproduced_exceptions"] = req.reproduced_exceptions
         return tasks.TaskPlan(title="t", body="b", patch="p")
 
     def fake_publish(cfg, gh, req, plan, **kwargs):
@@ -186,7 +187,7 @@ def test_reproduced_seeds_prompt_and_investigates(monkeypatch):
         monkeypatch,
         repro_outcome=VerifyOutcome(
             REPRODUCED,
-            tracebacks={"n": "RuntimeError: boom"},
+            tracebacks={"n": "RuntimeError: boom\nsrc/a.py:3: RuntimeError"},
             run_url="https://github.com/o/r/actions/runs/111-repro",
         ),
         classify_result=ClassifyResult(PRODUCT_ISSUE, reason="hard crash"),
@@ -199,6 +200,7 @@ def test_reproduced_seeds_prompt_and_investigates(monkeypatch):
     assert "genuine library/model bug" in seeded  # product_issue routing note
     # the reproduce run is threaded to the request for the PR "failed before" link
     assert rec["reproduce_run_url"] == "https://github.com/o/r/actions/runs/111-repro"
+    assert rec["reproduced_exceptions"] == {"n": "RuntimeError"}
     assert result.pr_number == 1
     # reproduce dispatched with a distinct correlation id + resolved base sha.
     assert rec["reproduce_kwargs"]["correlation_id"] == "job1234-repro"
