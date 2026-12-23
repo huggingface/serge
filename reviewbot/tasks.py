@@ -1019,7 +1019,8 @@ def _validate_patch(
       :func:`publish_task` to commit directly.
 
     ``report``, when given, is stamped with ``rejection``: ``"apply"`` when
-    ``git apply`` refused the patch, ``"normalize"`` when the normalizer did, and
+    ``git apply`` refused the patch, ``"normalize"`` when the normalizer did,
+    ``"undone"`` when the normalizer restored the original code,
     ``"duplicate"`` when the change repeats one of ``rejected_attempts``, and
     ``""`` when the answer is accepted. The caller needs the distinction because
     the two want different correction turns — a normalizer rejection carries its
@@ -1218,7 +1219,14 @@ def _validate_patch(
 
     if report is not None:
         clone_cache.stage_all(checkout)
-        signature = change_signature(clone_cache.collect_changes(checkout))
+        changes = clone_cache.collect_changes(checkout)
+        if not changes:
+            report["rejection"] = "undone"
+            clone_cache.reset_worktree(checkout)
+            emit("rejected_patch", _bounded_rejected_patch(patch))
+            emit("log", "The normalizer undid the whole patch; sending it back.")
+            return _UNDONE_PATCH_FEEDBACK, False
+        signature = change_signature(changes)
         report["signature"] = signature
         repeated = find_repeat(signature, rejected_attempts)
         if repeated is not None:
@@ -1479,6 +1487,24 @@ def _checkout_reader(checkout: Checkout) -> Callable[[str], Optional[list[str]]]
             return None
 
     return read
+
+
+# `make fix-repo` rewrites generated code, so it can restore exactly what the
+# patch changed and still exit 0.
+_UNDONE_PATCH_FEEDBACK = (
+    "Your patch applied cleanly, but the repository's normalizer then put the "
+    "original code back: nothing of your change is left. That happens when the "
+    "code you edited is generated from somewhere else. Read the file and check:\n\n"
+    "- A `# Copied from <path>` comment above the class or function: the block is "
+    "overwritten with that source. If only this model needs the change, remove the "
+    "comment in the same patch (keep it on methods that still match). Do not use "
+    "`# Ignore copy` on a decorated method: the normalizer then keeps the old "
+    "version next to yours and the class defines it twice. If the "
+    "source has the same bug, fix the source instead.\n"
+    "- A `modular_*.py` next to the file: the `modeling_*.py` is regenerated from "
+    "it. Make the change in the modular file.\n\n"
+    "Return the corrected change."
+)
 
 
 def _bounded_normalize_feedback(output: str) -> str:

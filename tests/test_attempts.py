@@ -202,6 +202,37 @@ def test_gate_returns_a_repeat_once_then_marks_it(repo, monkeypatch):
     assert report["repeats_attempt"] == 1
 
 
+def test_gate_returns_a_patch_the_normalizer_undid(repo, monkeypatch):
+    checkout, cache = repo
+    logs = []
+
+    def restore(cfg, checkout, emit):
+        subprocess.run(["git", "-C", checkout.path, "checkout", "HEAD", "--", "."])
+        return 0, ""
+
+    monkeypatch.setattr(tasks, "_run_repo_normalizer", restore)
+    monkeypatch.setattr(tasks, "_expectation_shape_problems", lambda *a: [])
+    monkeypatch.setattr(tasks, "_condense_added_comments", lambda *a, **k: None)
+    edits = [{"path": "a.py", "old": "x = 0", "new": "x = 1"}]
+    report = {}
+    feedback, prepared = tasks._validate_patch(
+        SimpleNamespace(task_normalize_command=["true"]),
+        checkout=checkout,
+        clone_cache=cache,
+        content=json.dumps({"title": "t", "body": "b", "edits": edits}),
+        emit=lambda kind, text: logs.append(text),
+        report=report,
+        rejected_attempts=[],
+    )
+    assert not prepared and "# Copied from" in feedback and "modular_" in feedback
+    assert report["rejection"] == "undone" and report["signature"] == ""
+    assert not any("normalizer is clean" in t for t in logs)
+
+    # The corrected patch survives and is accepted.
+    assert _validate(repo, "x = 1", monkeypatch, report, []) == (None, True)
+    assert report["rejection"] == ""
+
+
 def test_gate_accepts_a_new_change_after_a_repeat(repo, monkeypatch):
     report = {}
     _validate(repo, "x = 1", monkeypatch, report, [])
