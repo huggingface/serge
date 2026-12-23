@@ -438,6 +438,10 @@ class Config:
     # (reviewbot/auto_merge.py). serge never merges: a separate sweeper does,
     # after a 7-day objection window. Off until that sweeper exists.
     task_auto_merge_label: bool = False
+    # Decide the PR's "Verified on GPU" claim per test: a test whose expected
+    # values the patch rewrote passes by construction, whatever else the patch
+    # changed (reviewbot/expected_values.py). Off: decided for the whole patch.
+    task_claim_per_test: bool = False
     # Optional free-text guidance injected into the task system prompt and the
     # normalize-failure feedback, alongside the normalize command. Use it to
     # encode policy the command itself can't express — e.g. "prefer root-cause
@@ -815,6 +819,7 @@ class Config:
             task_expectation_key_check=_bool_env("TASK_EXPECTATION_KEY_CHECK", True),
             task_expectation_hard_block=_bool_env("TASK_EXPECTATION_HARD_BLOCK", True),
             task_auto_merge_label=_bool_env("TASK_AUTO_MERGE_LABEL", False),
+            task_claim_per_test=_bool_env("TASK_CLAIM_PER_TEST", False),
             task_preflight_command=(
                 shlex.split(os.environ.get("TASK_PREFLIGHT_COMMAND") or "") or None
             ),
