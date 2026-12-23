@@ -114,6 +114,16 @@ def _failure_change(entry: dict) -> str:
     return ""
 
 
+def failure_changes(result: dict | None) -> tuple[str, ...]:
+    """Distinct changes for the group; the job report keeps the per-test detail."""
+    changes = (
+        _failure_change(entry)
+        for entry in (result or {}).get("targeted") or []
+        if isinstance(entry, dict)
+    )
+    return tuple(dict.fromkeys(change for change in changes if change))
+
+
 @dataclass
 class VerifyOutcome:
     verdict: str
@@ -125,16 +135,6 @@ class VerifyOutcome:
     @property
     def is_fixed(self) -> bool:
         return self.verdict == FIXED
-
-    @property
-    def failure_changes(self) -> tuple[str, ...]:
-        """Distinct changes for the group; the job report keeps the per-test detail."""
-        changes = (
-            _failure_change(entry)
-            for entry in (self.result or {}).get("targeted") or []
-            if isinstance(entry, dict)
-        )
-        return tuple(dict.fromkeys(change for change in changes if change))
 
 
 def _looks_like_nodeid(token: str) -> bool:
