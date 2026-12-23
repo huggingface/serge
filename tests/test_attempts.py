@@ -139,6 +139,40 @@ def test_round_three_sees_both_earlier_attempts(monkeypatch):
     assert attempts[1].tests == {"t.py::a": False, "t.py::b": True}
 
 
+def test_retry_reports_only_distinct_changes_from_this_candidates_attempts(monkeypatch):
+    def rejected(*changes):
+        result = _res("not_fixed", no_change=True)
+        result.verify_detail = {
+            "targeted": [
+                {
+                    "nodeid": f"t.py::test_{i}",
+                    "baseline": "failed",
+                    "patched": "failed",
+                    "failure_changed": change,
+                }
+                for i, change in enumerate(changes)
+            ]
+        }
+        return result
+
+    first = "OutOfMemoryError → AssertionError"
+    second = "TypeError → ValueError"
+    plans = [_plan("+one"), _plan("+two"), _plan("+three"), _plan("+other")]
+    _rounds(
+        monkeypatch,
+        plans.copy(),
+        [rejected(first), rejected(first, second), _res("fixed"), _res("fixed")],
+    )
+    _call(_cfg(on_gpu=True, rounds=2))
+    _call(_cfg(on_gpu=True, rounds=2))
+    assert [p.prior_failure_changes for p in plans] == [
+        (),
+        (first,),
+        (first, second),
+        (),
+    ]
+
+
 def test_a_patch_repeated_after_the_warning_ends_the_job(monkeypatch):
     first = _res("not_fixed", no_change=True)
     published = [first]

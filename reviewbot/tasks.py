@@ -80,6 +80,7 @@ from .verify import (
     REPRODUCED,
     VerifyOutcome,
     extract_verify_targets,
+    failure_changes,
     gate_did_not_run,
     patch_needs_collateral,
     run_gpu_reproduce,
@@ -294,6 +295,8 @@ class TaskPlan:
     # Number of the rejected attempt this patch still repeats after the agent
     # was told so once; 0 when the patch is new.
     repeats_attempt: int = 0
+    # Reporting only: the retry instruction still comes from the tracebacks.
+    prior_failure_changes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -2307,6 +2310,9 @@ def _decorate_body(
     # the serge footer (not tacked on after them).
     if verification_footer:
         body += f"\n{verification_footer}"
+        if plan.prior_failure_changes:
+            changes = ", ".join(plan.prior_failure_changes[:3])
+            body += f"\n- **Earlier failed attempts:** {changes}."
     # A shape problem the correction budget could not fix
     # (reviewbot/expectation_keys.py). The PR still opens, because a human may
     # judge the value fine, but the reviewer is told before reading the diff.
@@ -2397,10 +2403,11 @@ def _verify_failure_message(outcome: VerifyOutcome) -> str:
         "no_result": "the GPU verify workflow produced no result artifact",
     }
     reason = reasons.get(outcome.verdict, outcome.verdict)
-    lines = [
-        f"GPU verification did not confirm the fix (`{outcome.verdict}`): {reason}.",
-        "No PR was opened.",
-    ]
+    first = f"GPU verification did not confirm the fix (`{outcome.verdict}`): {reason}."
+    # The tracking issue only keeps the first sentence of the first line.
+    if changes := failure_changes(outcome.result):
+        first = f"Failure changed: {', '.join(changes[:3])}; {reason}."
+    lines = [first, "No PR was opened."]
     if outcome.run_url:
         lines.append(f"Verify run: {outcome.run_url}")
     if outcome.detail:
@@ -3576,6 +3583,9 @@ def prepare_and_publish_candidate(
             clone_cache.reset_worktree(checkout)
             result.session = session
             return result
+        plan.prior_failure_changes = tuple(
+            dict.fromkeys(change for a in rejected for change in a.failure_changes)
+        )
         try:
             result = publish_task(
                 cfg,

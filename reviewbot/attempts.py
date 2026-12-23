@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .clone_cache import FileChange
 from .expectation_keys import RULE_TEXT
+from .verify import failure_changes
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Attempt:
     tests: dict[str, bool] = field(default_factory=dict)
     # Tests outside the group that this patch broke.
     broke: tuple[str, ...] = ()
+    failure_changes: tuple[str, ...] = ()
 
     @classmethod
     def from_verdict(
@@ -48,6 +50,7 @@ class Attempt:
             patch=patch,
             signature=signature,
             verdict=verdict,
+            failure_changes=failure_changes(detail),
             tests={
                 str(t["nodeid"]): t.get("patched") == "green"
                 for t in detail.get("targeted") or []
